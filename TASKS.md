@@ -57,14 +57,57 @@ This file is the prioritized engineering backlog and working upgrade log for the
     the project checkouts, campaign data, and archive flags outside the update.
   - **Status** The updater passed local fixture tests. Live validation needs
     two published app revisions.
+- [x] **Resize the menu bar panel vertically.** Drag the bottom grip to change
+  its height within the visible display. The Developer build and relaunch passed.
 
 ### Datamak Lite storage refresh
 
+- [x] **Fetch remote quotas from the dashboard Refresh button.** A manual
+  refresh reloads the catalog and checks each supported machine shown in
+  Storage. The Developer app builds with the updated action.
 - [x] **Refresh storage quotas from each machine card.** Reuse authenticated
   SSH when available, offer a Terminal connection when sign-in is needed, and
   retain the last successful quota reading with its scope and timestamp.
+  Show Home and each reported project or filesystem quota on the machine card.
   Polaris passed a live check. Aurora and Perlmutter quota parsing was checked
   against the facilities’ documented output.
+- [x] **Open storage details and archive records inline on each machine card.**
+  Show both controls on collapsed cards and let them expand independently.
+
+### Datamak Lite campaign status sync
+
+- [x] **Reload the dashboard as batch status checks save results.** A local
+  fixture verified that individual checks and each batch check that records an
+  observation trigger a reload, including when the status text stays the same.
+- [x] **Refresh run status from registered Perlmutter GX pools.**
+  Use one read-only SSH check per campaign and save verified observations
+  automatically to the local catalog. Confirm running worker claims against
+  Slurm when the record supplies an exact job ID.
+- [x] **Verify running and pending Perlmutter simulations from their folders.**
+  Use registered logs, exact case matches for shared GX pools, and Slurm job or
+  step evidence. Save verified updates and report cases with inconclusive evidence.
+- [x] **Check registered Polaris jobs.** Show reusable SSH sessions in Campaigns
+  and refresh exact PBS IDs from the live queue and retained history.
+- [x] **Sync remote simulation status from the dashboard header.** Run the
+  supported campaign checks in sequence, starting with eligible Perlmutter
+  folders and Slurm, then checking remote Perlmutter GX pool databases and
+  Polaris PBS. Save verified observations to the local catalog. Show progress
+  and results in the dashboard and keep the details in each campaign.
+  The Developer build, a local batch fixture, and 17 status sync tests passed.
+- [x] **Highlight campaigns that need attention in the campaign list.** Each
+  campaign appears once and expands to show its alerts. The demo verified
+  the yellow highlight, inline alert details, and the **To review** filter.
+- [x] **Review and dismiss individual simulations in the dashboard.** Show
+  review reasons and available checks in the campaign row. Filter simulations
+  by status and type in one scroll area. Keep successful and dismissed counts
+  separate and preserve each recorded run status. Temporary-catalog tests
+  cover dismissal, reopening, and fresh scheduler observations.
+- [x] **Show simulation pools and review their members together.** Expand
+  registered pools in the simulation list to see their members and scan goal.
+  Pool dismissal is scoped to the selected campaign. Tests cover shared
+  pools, current activity, and a membership change before confirmation.
+- [ ] **Extend status coverage to Aurora.** Account for tracked jobs that have
+  left the active queue and surface uncertain cases for review.
 
 ## P0 - High Priority
 

@@ -14,6 +14,7 @@ struct Snapshot: Decodable, Equatable {
 
     var runningCampaigns: Int { campaigns.filter { ($0.running ?? 0) > 0 }.count }
     var pendingCampaigns: Int { campaigns.filter { ($0.pending ?? 0) > 0 }.count }
+    var completedCampaigns: Int { campaigns.filter { $0.state == "completed" }.count }
     var hasAttention: Bool { !alerts.isEmpty || campaigns.contains { $0.needsReview } }
 }
 
@@ -28,13 +29,151 @@ struct CampaignSnapshot: Decodable, Equatable, Identifiable {
     let running: Int?
     let pending: Int?
     let completed: Int?
+    let successful: Int?
+    let dismissed: Int?
+    let stale: Int?
     let attention: Int?
     let countKind: String?
     let state: String
     let message: String?
+    let simulations: [CampaignSimulation]?
+    let simulationPools: [CampaignSimulation]?
+    let poolGroups: [CampaignPool]?
 
     var id: String { uid }
     var needsReview: Bool { state == "attention" || state == "unavailable" || (attention ?? 0) > 0 }
+
+    func needsReview(in alerts: [SnapshotAlert], statusChecks: [StatusSyncSource: StatusSyncResult]?) -> Bool {
+        needsReview || alerts.contains { $0.campaignUid == uid }
+            || (state != "completed" && statusChecks?.contains { source, result in
+                supportsSyncSource(source) && result.needsReview
+            } == true)
+    }
+
+    var supportsStatusSync: Bool {
+        hasPerlmutter
+            && "\(name) \(uid)".lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .contains("gx")
+    }
+
+    var supportsFolderStatusVerification: Bool {
+        simulations?.contains { simulation in
+            guard simulation.state == "running" || simulation.state == "pending" else { return false }
+            if let machine = simulation.details?.machine {
+                return machine.caseInsensitiveCompare("Perlmutter") == .orderedSame
+            }
+            return hasPerlmutter
+        } ?? false
+    }
+
+    var supportsPolarisStatusSync: Bool {
+        machines.contains { $0.caseInsensitiveCompare("Polaris") == .orderedSame }
+    }
+
+    func supportsSyncSource(_ source: StatusSyncSource) -> Bool {
+        switch source {
+        case .database: supportsStatusSync
+        case .folders: supportsFolderStatusVerification
+        case .polaris: supportsPolarisStatusSync
+        }
+    }
+
+    private var hasPerlmutter: Bool {
+        machines.contains { $0.caseInsensitiveCompare("Perlmutter") == .orderedSame }
+    }
+}
+
+struct CampaignPool: Decodable, Equatable, Identifiable {
+    let uid: String
+    let name: String
+    let goal: String?
+    let memberUids: [String]
+    let reviewVersion: String
+
+    var id: String { uid }
+}
+
+struct CampaignSimulation: Decodable, Equatable, Identifiable {
+    let uid: String
+    let name: String
+    let kind: String?
+    let status: String
+    let state: String
+    let disposition: String?
+    let staleActivity: Bool?
+    let reviewVersion: String?
+    let canDismiss: Bool?
+    let canReopen: Bool?
+    let reviewNote: String?
+    let poolGoal: String?
+    let details: CampaignSimulationDetails?
+
+    var id: String { uid }
+    var needsReview: Bool { state == "attention" || staleActivity == true }
+    var listPriority: Int {
+        switch state {
+        case "running": 0
+        case "pending": 1
+        case "attention": 2
+        case "completed": 3
+        default: 4
+        }
+    }
+
+    var reviewDecision: String? {
+        switch disposition {
+        case "accepted_failure": "Accepted failure"
+        case "put_aside": "Put aside"
+        default: nil
+        }
+    }
+}
+
+private enum CampaignSimulationRow: Identifiable {
+    case pool(CampaignPool, members: [CampaignSimulation], matching: [CampaignSimulation])
+    case poolRecord(CampaignSimulation)
+    case simulation(CampaignSimulation)
+
+    var id: String {
+        switch self {
+        case .pool(let pool, _, _): pool.uid
+        case .poolRecord(let record), .simulation(let record): record.uid
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .pool(let pool, _, _): pool.name
+        case .poolRecord(let record), .simulation(let record): record.name
+        }
+    }
+
+    var priority: Int {
+        switch self {
+        case .pool(_, _, let matching): matching.map(\.listPriority).min() ?? 4
+        case .poolRecord(let record), .simulation(let record): record.listPriority
+        }
+    }
+}
+
+struct CampaignSimulationDetails: Decodable, Equatable {
+    let machine: String?
+    let runPath: String?
+    let updatedAt: String?
+    let observedAt: String?
+    let jobId: String?
+    let scientificStatus: String?
+    let archivePath: String?
+    let archiveState: String?
+    let files: [CampaignSimulationFile]?
+    let fileCount: Int?
+}
+
+struct CampaignSimulationFile: Decodable, Equatable, Identifiable {
+    let id: String
+    let kind: String
+    let path: String
 }
 
 struct MachineSnapshot: Decodable, Equatable, Identifiable {
@@ -42,6 +181,8 @@ struct MachineSnapshot: Decodable, Equatable, Identifiable {
     let name: String
     let remoteRuns: Int
     let archivedRuns: Int
+    let knownArchiveBytes: Int64?
+    let measuredArchives: Int?
     let knownBytes: Int64?
     let measuredRuns: Int
     let quotaUsedBytes: Int64?
@@ -63,6 +204,17 @@ struct StorageRecord: Decodable, Equatable, Identifiable {
     let archiveState: String?
     let archiveDetail: String?
     let archivePlanEligible: Bool?
+    let archiveSourceKind: String?
+    var isArchivedSimulation: Bool { kind == "archive" && archiveSourceKind == "simulation" }
+
+    var archiveKindLabel: String? {
+        switch archiveSourceKind {
+        case "pool": "Pool"
+        case "collection": "Collection"
+        case "simulation_history_directory": "History directory"
+        default: nil
+        }
+    }
 }
 
 struct SnapshotAlert: Decodable, Equatable, Identifiable {
@@ -74,6 +226,7 @@ struct SnapshotAlert: Decodable, Equatable, Identifiable {
 
 struct Dashboard: View {
     static let defaultSize = NSSize(width: 468, height: 564)
+    private static let simulationRowHeight: CGFloat = 38
 
     let snapshot: Snapshot?
     let error: String?
@@ -86,19 +239,61 @@ struct Dashboard: View {
     @ObservedObject var archiveQueue: ArchiveQueue
     let archiveQueueReadError: String?
     @ObservedObject var remoteQuotas: RemoteQuotaStore
-    var resizesVertically = false
+    @ObservedObject var statusSync: StatusSyncStore
+    let presentation: Int
+    let resizePanel: ((CGFloat) -> Void)?
 
     @DashboardState private var tab: Tab = .campaigns
     @DashboardState private var filter: CampaignFilter = .all
+    @DashboardState private var expandedCampaign: String?
+    @DashboardState private var simulationKind: String?
+    @DashboardState private var simulationFilter: SimulationFilter = .all
+    @DashboardState private var expandedSimulation: String?
+    @DashboardState private var expandedPool: String?
+    @DashboardState private var reviewingPool: String?
+    @DashboardState private var reviewingSimulation: String?
+    @DashboardState private var reviewNote = ""
     @DashboardState private var detail: Detail?
     @DashboardState private var storageFilter: StorageFilter = .remote
+    @DashboardState private var expandedMachines: Set<String> = []
+    @DashboardState private var expandedArchives: Set<String> = []
     @DashboardState private var archiveActionError: String?
     @DashboardState private var archiveExportMessage: String?
+    @DashboardState private var resizePointerY: CGFloat?
     @Environment(\.colorScheme) private var scheme
 
     private enum Tab: String, CaseIterable { case campaigns = "Campaigns", storage = "Storage" }
-    private enum Detail: Hashable { case campaign(String), machine(String), archiveQueue }
-    private enum CampaignFilter: String { case all, running, pending, review }
+    private enum Detail: Hashable { case machine(String), archiveQueue, remoteSync }
+    private enum SimulationFilter: String, CaseIterable {
+        case all = "All statuses", review = "Needs review", active = "Active"
+        case successful = "Successful", dismissed = "Dismissed", other = "Other recorded"
+
+        func includes(_ simulation: CampaignSimulation) -> Bool {
+            switch self {
+            case .all: true
+            case .review: simulation.needsReview
+            case .active: simulation.state == "running" || simulation.state == "pending"
+            case .successful: simulation.state == "completed" && simulation.disposition == nil
+            case .dismissed: simulation.disposition != nil
+            case .other: simulation.state == "other"
+            }
+        }
+    }
+    private enum CampaignFilter {
+        case all, running, pending, review, completed
+
+        var listTitle: String {
+            switch self {
+            case .all: "Registered campaigns"
+            case .running: "Campaigns with running work"
+            case .pending: "Campaigns with pending work"
+            case .review: "Campaigns to review"
+            case .completed: "Completed campaigns"
+            }
+        }
+
+        var focusesActivity: Bool { self == .running || self == .pending }
+    }
     private enum StorageFilter: String, CaseIterable {
         case remote, archive, disk
 
@@ -140,6 +335,7 @@ struct Dashboard: View {
         scheme == .dark ? Color(red: 1, green: 0.77, blue: 0.36) :
             Color(red: 0.56, green: 0.32, blue: 0.05)
     }
+    private var attentionFill: Color { amber.opacity(0.08) }
     private var blue: Color {
         scheme == .dark ? Color(red: 0.53, green: 0.74, blue: 0.98) :
             Color(red: 0.21, green: 0.34, blue: 0.58)
@@ -148,6 +344,16 @@ struct Dashboard: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            if let batch = statusSync.batch {
+                remoteSyncSummary(batch)
+            }
+            if let error = statusSync.reviewError {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(amber)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 8)
+            }
             if let snapshot {
                 if error != nil {
                     Label("Refresh failed. Showing the previous snapshot.", systemImage: "exclamationmark.circle")
@@ -220,11 +426,22 @@ struct Dashboard: View {
             }
             footer
         }
-        .frame(width: Self.defaultSize.width,
-               height: resizesVertically ? nil : Self.defaultSize.height)
-        .frame(minHeight: resizesVertically ? Self.defaultSize.height : nil,
-               maxHeight: resizesVertically ? .infinity : nil)
+        .frame(width: Self.defaultSize.width)
+        .frame(minHeight: resizePanel == nil ? Self.defaultSize.height : nil, maxHeight: .infinity)
         .tint(accent)
+        .onChange(of: presentation) { _, _ in
+            expandedCampaign = nil
+            expandedSimulation = nil
+            expandedPool = nil
+            reviewingPool = nil
+            reviewingSimulation = nil
+            expandedMachines.removeAll()
+            expandedArchives.removeAll()
+            resizePointerY = nil
+        }
+        .onChange(of: filter) { _, selection in
+            simulationFilter = selection == .review ? .review : .all
+        }
         .alert("Archive queue", isPresented: Binding(
             get: { archiveActionError != nil },
             set: { if !$0 { archiveActionError = nil } }
@@ -236,7 +453,8 @@ struct Dashboard: View {
     }
 
     private var header: some View {
-        HStack(spacing: 11) {
+        let refreshLabel = isDemo ? "Refresh local records" : "Refresh local records and remote quotas"
+        return HStack(spacing: 11) {
             ZStack {
                 RoundedRectangle(cornerRadius: 11)
                     .fill(accent.opacity(0.13))
@@ -254,6 +472,9 @@ struct Dashboard: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if !isDemo {
+                remoteSyncButton
+            }
             if isRefreshing {
                 ProgressView()
                     .controlSize(.small)
@@ -267,14 +488,55 @@ struct Dashboard: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
-                .help("Refresh local records")
-                .accessibilityLabel("Refresh local records")
+                .help(refreshLabel)
+                .accessibilityLabel(refreshLabel)
                 .keyboardShortcut("r", modifiers: .command)
             }
         }
         .padding(.horizontal, 20)
         .padding(.top, 17)
         .padding(.bottom, 14)
+    }
+
+    private var remoteSyncButton: some View {
+        let sources: [StatusSyncSource] = [.folders, .database, .polaris]
+        let campaigns = snapshot?.campaigns ?? []
+        let targets = sources.flatMap { source in
+            campaigns.filter { $0.supportsSyncSource(source) }.map { campaign in
+                StatusSyncTarget(campaignUID: campaign.uid, campaignName: campaign.name, source: source)
+            }
+        }
+        return Button {
+            statusSync.refreshAll(targets)
+        } label: {
+            Label("Sync remote", systemImage: "arrow.triangle.2.circlepath")
+        }
+        .buttonStyle(.bordered)
+        .disabled(targets.isEmpty || statusSync.batch?.isRunning == true || !statusSync.operations.isEmpty)
+        .help(targets.isEmpty ? "No registered campaigns support remote status sync" :
+                "Sync remote pool database and simulation statuses")
+    }
+
+    private func remoteSyncSummary(_ batch: StatusSyncBatch) -> some View {
+        let changes = batch.results.values.reduce(0) { $0 + ($1.applied ?? 0) }
+        return HStack(spacing: 7) {
+            if batch.isRunning {
+                ProgressView().controlSize(.small).accessibilityHidden(true)
+                Text("Syncing remote status (\(batch.completed) of \(batch.targets.count) checks)")
+            } else {
+                Text("Remote sync finished · \(changes) status changes")
+            }
+            Spacer(minLength: 4)
+            if detail != .remoteSync {
+                Button("Details") { detail = .remoteSync }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Remote sync details")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
     }
 
     private var footer: some View {
@@ -305,38 +567,82 @@ struct Dashboard: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 20)
             .frame(height: 35)
+            if let resizePanel {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.6))
+                    .frame(width: 32, height: 4)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 15)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            // The grip moves as the popover grows. Use screen coordinates.
+                            let pointerY = NSEvent.mouseLocation.y
+                            let previousY = resizePointerY
+                            resizePointerY = pointerY
+                            if let previousY { resizePanel(previousY - pointerY) }
+                        }
+                        .onEnded { _ in resizePointerY = nil })
+                    .help("Drag to change the panel height")
+                    .accessibilityLabel("Panel height")
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment: resizePanel(48)
+                        case .decrement: resizePanel(-48)
+                        @unknown default: break
+                        }
+                    }
+            }
         }
     }
 
     private func campaignsView(_ snapshot: Snapshot) -> some View {
         let alerts = snapshot.alerts
-        let visibleAlerts = filter == .review ? alerts : Array(alerts.prefix(2))
         let campaigns = snapshot.campaigns
-        let reviewCount = campaigns.filter { needsReview($0, in: alerts) }.count
+        let campaignUIDs = Set(campaigns.map(\.uid))
+        let standaloneAlerts = alerts.filter { alert in
+            guard let uid = alert.campaignUid else { return true }
+            return !campaignUIDs.contains(uid)
+        }
+        let visibleAlerts = filter == .review ? standaloneAlerts : Array(standaloneAlerts.prefix(2))
+        let reviewCampaigns = Set(campaigns.filter { campaign in
+            campaign.needsReview(in: alerts, statusChecks: statusSync.results[campaign.uid])
+        }.map(\.uid))
         let visible = campaigns.filter { campaign in
             switch filter {
             case .all: true
             case .running: (campaign.running ?? 0) > 0
             case .pending: (campaign.pending ?? 0) > 0
-            case .review: needsReview(campaign, in: alerts)
+            case .review: reviewCampaigns.contains(campaign.uid)
+            case .completed: campaign.state == "completed"
             }
         }
         return VStack(alignment: .leading, spacing: 13) {
-            HStack(spacing: 8) {
-                counter("Running", snapshot.runningCampaigns, icon: "play.circle", color: accent, filter: .running)
-                counter("Pending", snapshot.pendingCampaigns, icon: "clock", color: blue, filter: .pending)
-                counter("To review", reviewCount, icon: "exclamationmark.circle", color: amber, filter: .review)
+            VStack(alignment: .leading, spacing: 6) {
+                sectionTitle("Campaign counts")
+                HStack(spacing: 8) {
+                    counter("Running", snapshot.runningCampaigns, icon: "play.circle", color: accent, filter: .running)
+                    counter("Pending", snapshot.pendingCampaigns, icon: "clock", color: blue, filter: .pending)
+                    counter("To review", reviewCampaigns.count, icon: "exclamationmark.circle", color: amber, filter: .review)
+                    counter("Completed", snapshot.completedCampaigns, icon: "checkmark.circle", color: .secondary, filter: .completed)
+                }
             }
             .accessibilityElement(children: .contain)
-            .accessibilityLabel("Campaign counts")
 
-            if !alerts.isEmpty && filter != .running && filter != .pending {
+            if !isDemo, statusSync.polarisConnected, campaigns.contains(where: \.supportsPolarisStatusSync) {
+                Label("Polaris connected", systemImage: "link")
+                    .font(.caption)
+                    .foregroundStyle(accent)
+                    .help("Expand a Polaris campaign to check its PBS status.")
+            }
+
+            if !visibleAlerts.isEmpty && (filter == .all || filter == .review) {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack {
                         sectionTitle("Needs attention")
                         Spacer()
-                        if visibleAlerts.count < alerts.count {
-                            Button("See all \(alerts.count)") { filter = .review }
+                        if visibleAlerts.count < standaloneAlerts.count {
+                            Button("See all \(standaloneAlerts.count)") { filter = .review }
                                 .font(.caption)
                                 .buttonStyle(.borderless)
                         }
@@ -344,30 +650,22 @@ struct Dashboard: View {
                     VStack(spacing: 0) {
                         ForEach(visibleAlerts) { alert in
                             if alert.id != visibleAlerts.first?.id { rowDivider }
-                            if let campaign = campaigns.first(where: { $0.uid == alert.campaignUid }) {
-                                Button { detail = .campaign(campaign.uid) } label: {
-                                    alertRow(alert, campaignName: campaign.name)
-                                }
-                                    .buttonStyle(.plain)
-                            } else {
-                                alertRow(alert)
-                            }
+                            alertRow(alert)
                         }
                     }
-                    .background(amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    .background(attentionFill, in: RoundedRectangle(cornerRadius: 10))
                 }
             }
 
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    sectionTitle(filter == .all ? "Registered campaigns" : "\(visible.count) of \(campaigns.count) campaigns")
+                    sectionTitle(filter.listTitle)
                     Spacer()
-                    if filter == .all {
-                        Text(campaigns.count.formatted())
-                            .monospacedDigit()
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
+                    Text(visible.count.formatted())
+                        .monospacedDigit()
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if filter != .all {
                         Button("Show all") { filter = .all }
                             .font(.caption)
                             .buttonStyle(.borderless)
@@ -382,27 +680,457 @@ struct Dashboard: View {
                     VStack(spacing: 0) {
                         ForEach(visible) { campaign in
                             if campaign.id != visible.first?.id { rowDivider }
-                            Button {
-                                detail = .campaign(campaign.uid)
-                            } label: {
-                                campaignRow(campaign)
-                            }
-                            .buttonStyle(.plain)
+                            campaignItem(campaign, alerts: alerts, needsReview: reviewCampaigns.contains(campaign.uid))
                         }
                     }
                     .background(panelFill, in: RoundedRectangle(cornerRadius: 10))
                 }
             }
         }
+        .task(id: presentation) {
+            if !isDemo, campaigns.contains(where: \.supportsPolarisStatusSync) {
+                statusSync.probePolarisConnection()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if !isDemo, campaigns.contains(where: \.supportsPolarisStatusSync) {
+                statusSync.probePolarisConnection()
+            }
+        }
+    }
+
+    private func campaignItem(_ campaign: CampaignSnapshot, alerts: [SnapshotAlert], needsReview: Bool) -> some View {
+        let expanded = expandedCampaign == campaign.uid
+        let related = alerts.filter { $0.campaignUid == campaign.uid }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                Button {
+                    expandedCampaign = expanded ? nil : campaign.uid
+                    simulationKind = nil
+                    simulationFilter = filter == .review ? .review : .all
+                    expandedSimulation = nil
+                    expandedPool = nil
+                    reviewingPool = nil
+                    reviewingSimulation = nil
+                } label: {
+                    campaignRow(campaign, alerts: related, expanded: expanded, needsReview: needsReview)
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                if !isDemo {
+                    campaignCheckMenu(campaign)
+                }
+            }
+            .background(needsReview ? attentionFill : .clear, in: RoundedRectangle(cornerRadius: 10))
+            if expanded {
+                rowDivider
+                campaignDetails(campaign, alerts: related)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 9)
+                    .background(expandedCampaignFill, in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 4)
+            }
+        }
+    }
+
+    private func campaignDetails(_ campaign: CampaignSnapshot, alerts: [SnapshotAlert]) -> some View {
+        let results = statusSync.results[campaign.uid] ?? [:]
+        return VStack(alignment: .leading, spacing: 8) {
+            if let simulations = campaign.simulations {
+                campaignSimulations(simulations, campaign: campaign)
+            }
+            DisclosureGroup("Details") {
+                VStack(alignment: .leading, spacing: 8) {
+                    detailLine("Running", campaign.running?.formatted() ?? "Unknown")
+                    detailLine("Pending", campaign.pending?.formatted() ?? "Unknown")
+                    if let successful = campaign.successful, let dismissed = campaign.dismissed {
+                        detailLine("Successful", successful.formatted())
+                        detailLine("Dismissed", dismissed.formatted())
+                    }
+                    if let count = campaign.attention, count > 0 { detailLine("Recorded issues", count.formatted()) }
+                    if let date = displayDate(campaign.updatedAt) { detailLine("Last record update", date) }
+                    if let date = displayDate(campaign.checkedAt) { detailLine("Last status observation", date) }
+                    ForEach(alerts) { alert in
+                        alertRow(alert)
+                    }
+                    ForEach(StatusSyncSource.allCases, id: \.self) { source in
+                        if let result = results[source] {
+                            statusSyncResult(result, campaignUID: campaign.uid, source: source,
+                                             canConnect: !statusCheckRunning(campaign))
+                        }
+                    }
+                    if let path = campaign.databasePath { pathLine("Campaign database", path) }
+                    if let path = campaign.profilePath { pathLine("Campaign profile", path) }
+                }
+                .padding(.top, 6)
+            }
+            .font(.caption)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func campaignSimulations(_ simulations: [CampaignSimulation], campaign: CampaignSnapshot) -> some View {
+        let poolRecords = campaign.simulationPools ?? []
+        let types = Set((simulations + poolRecords).map { $0.kind ?? "Unspecified" }).sorted()
+        let selectedKind = simulationKind.flatMap { types.contains($0) ? $0 : nil }
+        let matching = simulations.filter {
+            (selectedKind == nil || ($0.kind ?? "Unspecified") == selectedKind) && simulationFilter.includes($0)
+        }
+        let byUID = Dictionary(uniqueKeysWithValues: simulations.map { ($0.uid, $0) })
+        let matchingUIDs = Set(matching.map(\.uid))
+        let pools = campaign.poolGroups ?? []
+        let pooledUIDs = Set(pools.flatMap(\.memberUids))
+        let poolRows: [CampaignSimulationRow] = pools.compactMap { pool in
+            let members = pool.memberUids.compactMap { byUID[$0] }
+            let visible = members.filter { matchingUIDs.contains($0.uid) }
+            return visible.isEmpty ? nil : .pool(pool, members: members, matching: visible)
+        }
+        let recordRows = poolRecords.filter {
+            (selectedKind == nil || ($0.kind ?? "Unspecified") == selectedKind) && simulationFilter.includes($0)
+        }.map(CampaignSimulationRow.poolRecord)
+        let individualRows = matching.filter { !pooledUIDs.contains($0.uid) }.map(CampaignSimulationRow.simulation)
+        let rows = (poolRows + recordRows + individualRows).sorted { lhs, rhs in
+            (lhs.priority, lhs.name.lowercased(), lhs.id) < (rhs.priority, rhs.name.lowercased(), rhs.id)
+        }
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                sectionTitle("Simulations")
+                Text(rows.count.formatted()).font(.caption).foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer(minLength: 4)
+                Picker("Simulation status", selection: $simulationFilter) {
+                    ForEach(SimulationFilter.allCases, id: \.self) { status in
+                        Text(status.rawValue).tag(status)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .controlSize(.small)
+                .fixedSize()
+                if types.count > 1 {
+                    Picker("Simulation type", selection: Binding(get: { selectedKind }, set: {
+                        simulationKind = $0
+                        expandedSimulation = nil
+                        reviewingPool = nil
+                    })) {
+                        Text("All types").tag(nil as String?)
+                        ForEach(types, id: \.self) { kind in Text(kind).tag(Optional(kind)) }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            }
+            if rows.isEmpty {
+                Text(simulations.isEmpty && poolRecords.isEmpty ? "No simulations recorded." : "No simulations match these filters.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(rows) { row in
+                        Group {
+                            switch row {
+                            case .pool(let pool, let members, let visible):
+                                poolItem(pool, campaign: campaign, members: members, matching: visible)
+                            case .poolRecord(let record):
+                                poolRecordItem(record)
+                            case .simulation(let simulation):
+                                simulationItem(simulation, campaign: campaign)
+                            }
+                        }
+                        .overlay(alignment: .top) {
+                            if row.id != rows.first?.id { rowDivider }
+                        }
+                    }
+                }
+                .background(panelFill, in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .onChange(of: simulationFilter) { _, _ in
+            expandedSimulation = nil
+            reviewingSimulation = nil
+            reviewingPool = nil
+        }
+    }
+
+    private func poolItem(_ pool: CampaignPool, campaign: CampaignSnapshot,
+                          members: [CampaignSimulation], matching: [CampaignSimulation]) -> some View {
+        let expanded = expandedPool == pool.uid
+        let eligible = members.filter { $0.canDismiss == true }
+        let needsReview = members.filter(\.needsReview).count
+        let count = matching.count == members.count
+            ? "\(members.count.formatted()) simulations"
+            : "\(matching.count.formatted()) of \(members.count.formatted()) simulations"
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                expandedPool = expanded ? nil : pool.uid
+                expandedSimulation = nil
+                reviewingSimulation = nil
+                reviewingPool = nil
+            } label: {
+                poolRow(name: pool.name, goal: pool.goal,
+                        summary: needsReview == 0 ? count : "\(count) · \(needsReview.formatted()) to review",
+                        needsReview: needsReview > 0, expanded: expanded)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            if expanded {
+                rowDivider
+                if !isDemo, let database = campaign.databasePath, !eligible.isEmpty {
+                    poolReviewAction(pool, campaign: campaign, database: database,
+                                     eligible: eligible, total: members.count)
+                }
+                simulationList(matching, campaign: campaign)
+                    .padding(.leading, 15)
+                    .padding(.trailing, 5)
+                    .padding(.bottom, 5)
+            }
+        }
+    }
+
+    private func poolRecordItem(_ pool: CampaignSimulation) -> some View {
+        let expanded = expandedPool == pool.uid
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                expandedPool = expanded ? nil : pool.uid
+                expandedSimulation = nil
+                reviewingSimulation = nil
+                reviewingPool = nil
+            } label: {
+                poolRow(name: pool.name, goal: pool.poolGoal, summary: "0 linked simulations",
+                        needsReview: pool.needsReview, expanded: expanded)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            if expanded {
+                rowDivider
+                simulationDetails(pool)
+            }
+        }
+    }
+
+    private func poolRow(name: String, goal: String?, summary: String,
+                         needsReview: Bool, expanded: Bool) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name).font(.system(size: 12, weight: .medium)).lineLimit(2)
+                Text(goal ?? "Scan goal unrecorded")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(expanded ? nil : 2)
+                Text(summary)
+                    .font(.caption).foregroundStyle(needsReview ? amber : Color.secondary)
+            }
+            .multilineTextAlignment(.leading)
+            Spacer(minLength: 4)
+            statusPill("idle", title: "Pool")
+            campaignChevron(expanded)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func poolReviewAction(_ pool: CampaignPool, campaign: CampaignSnapshot, database: String,
+                                  eligible: [CampaignSimulation], total: Int) -> some View {
+        if reviewingPool == pool.uid {
+            let stale = eligible.filter { $0.staleActivity == true }.count
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Dismiss \(eligible.count.formatted()) of \(total.formatted()) pool simulations in this campaign, including eligible simulations hidden by filters.")
+                    .font(.caption)
+                if stale > 0 {
+                    Text("\(stale.formatted()) have stale recorded activity.")
+                        .font(.caption).foregroundStyle(amber)
+                }
+                dismissalControls(cancel: { reviewingPool = nil }) { decision in
+                    statusSync.dismissPool(campaignUID: campaign.uid, databasePath: database, poolUID: pool.uid,
+                                           version: pool.reviewVersion, decision: decision, note: reviewNote)
+                    reviewingPool = nil
+                }
+            }
+            .disabled(statusSync.isSavingReview)
+            .padding(10)
+        } else {
+            Button("Dismiss \(eligible.count.formatted()) in pool…") {
+                reviewingSimulation = nil
+                reviewNote = ""
+                reviewingPool = pool.uid
+            }
+            .disabled(statusSync.isSavingReview)
+            .padding(10)
+        }
+    }
+
+    private func simulationList(_ simulations: [CampaignSimulation], campaign: CampaignSnapshot) -> some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(simulations) { simulation in
+                simulationItem(simulation, campaign: campaign)
+                    .overlay(alignment: .top) {
+                        if simulation.id != simulations.first?.id { rowDivider }
+                    }
+            }
+        }
+        .background(panelFill, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func simulationItem(_ simulation: CampaignSimulation, campaign: CampaignSnapshot) -> some View {
+        let expanded = expandedSimulation == simulation.uid
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                expandedSimulation = expanded ? nil : simulation.uid
+                reviewingSimulation = nil
+                reviewingPool = nil
+            } label: {
+                simulationRow(simulation, expanded: expanded)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            if expanded {
+                simulationDetails(simulation)
+                if !isDemo, let database = campaign.databasePath, let version = simulation.reviewVersion {
+                    simulationReviewActions(simulation, campaign: campaign, database: database, version: version)
+                }
+            }
+        }
+    }
+
+    private func simulationRow(_ simulation: CampaignSimulation, expanded: Bool) -> some View {
+        let recordedStatus = simulation.status.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usesRecordedStatus = simulation.state == "attention" || simulation.state == "other"
+        let title: String? = if simulation.disposition != nil {
+            "Dismissed"
+        } else if simulation.staleActivity == true {
+            "Stale status"
+        } else if recordedStatus.lowercased().hasPrefix("walltime_stopped") ||
+                    recordedStatus.lowercased() == "stopped_walltime_limit" {
+            "Stopped · wall time"
+        } else if recordedStatus.lowercased() == "started_then_stopped_before_f3d" {
+            "Stopped · before f3d"
+        } else if usesRecordedStatus && !recordedStatus.isEmpty {
+            recordedStatus.replacingOccurrences(of: "_", with: " ").capitalized
+        } else {
+            nil
+        }
+        let badgeState = simulation.disposition != nil ? "dismissed" :
+            (simulation.staleActivity == true ? "attention" : simulation.state)
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(simulation.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    .help(simulation.name)
+                if let kind = simulation.kind {
+                    Text(kind).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            statusPill(badgeState, title: title)
+                .lineLimit(1)
+                .frame(maxWidth: 112, alignment: .trailing)
+                .help("Recorded status · \(recordedStatus.isEmpty ? "Unknown" : recordedStatus)")
+            campaignChevron(expanded)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .frame(height: Self.simulationRowHeight)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    private func simulationDetails(_ simulation: CampaignSimulation) -> some View {
+        let details = simulation.details
+        let status = simulation.status.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 7) {
+            Text(simulation.name).font(.caption).textSelection(.enabled)
+            detailLine("Recorded status", status.isEmpty ? "Unknown" : status)
+            if let decision = simulation.reviewDecision { detailLine("Review decision", decision) }
+            if let note = simulation.reviewNote, !note.isEmpty { detailLine("Review note", note) }
+            if let machine = details?.machine { detailLine("Machine", machine) }
+            if let job = details?.jobId { detailLine("Recorded job ID", job) }
+            if let path = details?.runPath { pathLine("Run path", path) }
+            if let date = displayDate(details?.observedAt, includeTime: true) { detailLine("Last status observation", date) }
+            if let date = displayDate(details?.updatedAt, includeTime: true) { detailLine("Record updated", date) }
+            if let scientificStatus = details?.scientificStatus { detailLine("Scientific status", scientificStatus) }
+            if let state = details?.archiveState, let badge = ArchiveBadge(rawValue: state) {
+                detailLine("Archive", badge == .unarchived ? "No archive recorded" : badge.title)
+            }
+            if let path = details?.archivePath { pathLine("Archive location", path) }
+            if let files = details?.files, !files.isEmpty {
+                let count = details?.fileCount ?? files.count
+                DisclosureGroup("Recorded files (\(count.formatted()))") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(files) { file in
+                            pathLine(file.kind.replacingOccurrences(of: "_", with: " "), file.path)
+                        }
+                        if count > files.count {
+                            Text("Showing \(files.count.formatted()) of \(count.formatted()) recorded files")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.caption)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(panelFill)
+    }
+
+    @ViewBuilder
+    private func simulationReviewActions(_ simulation: CampaignSimulation, campaign: CampaignSnapshot,
+                                         database: String, version: String) -> some View {
+        if simulation.canReopen == true {
+            Button("Reopen") {
+                statusSync.saveReview(campaignUID: campaign.uid, databasePath: database, runUID: simulation.uid,
+                                      version: version, decision: "reopen", note: "")
+            }
+            .disabled(statusSync.isSavingReview)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+        } else if simulation.canDismiss == true {
+            if reviewingSimulation == simulation.uid {
+                VStack(alignment: .leading, spacing: 6) {
+                    if simulation.staleActivity == true {
+                        Text("The last recorded activity is stale. Dismiss this attempt if it needs no further review.")
+                            .foregroundStyle(.secondary)
+                    }
+                    dismissalControls(cancel: { reviewingSimulation = nil }) { decision in
+                        statusSync.saveReview(campaignUID: campaign.uid, databasePath: database,
+                                              runUID: simulation.uid, version: version,
+                                              decision: decision, note: reviewNote)
+                    }
+                }
+                .disabled(statusSync.isSavingReview)
+                .padding(10)
+            } else {
+                Button("Dismiss…") {
+                    reviewingPool = nil
+                    reviewNote = ""
+                    reviewingSimulation = simulation.uid
+                }
+                .disabled(statusSync.isSavingReview)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func dismissalControls(cancel: @escaping () -> Void, save: @escaping (String) -> Void) -> some View {
+        TextField("Optional review note", text: $reviewNote)
+        HStack(spacing: 8) {
+            Menu("Dismiss") {
+                Button("Failed attempt reviewed") { save("accepted_failure") }
+                Button("No longer pursuing") { save("put_aside") }
+            }
+            Button("Cancel", action: cancel)
+        }
     }
 
     private func storageView(_ snapshot: Snapshot) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                sectionTitle("Storage by machine")
-                Spacer()
-                archiveQueueLink
-            }
+            sectionTitle("Storage by machine")
             if snapshot.machines.isEmpty {
                 Text("No machine storage records are available.")
                     .font(.callout)
@@ -412,49 +1140,90 @@ struct Dashboard: View {
             ForEach(snapshot.machines) { machine in
                 machineCard(machine)
             }
-            Text(isDemo ? "Illustrative sizes and quotas." : "Sizes and run locations come from recorded observations.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.top, 2)
+            archiveQueueLink.frame(maxWidth: .infinity, alignment: .trailing)
         }
+    }
+
+    private func archiveDetails(_ machine: MachineSnapshot) -> some View {
+        let archives = (machine.storage ?? []).filter { $0.kind == "archive" }.sorted {
+            let first = $0.observedAt ?? ""
+            let second = $1.observedAt ?? ""
+            if first != second { return first > second }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        let simulations = archives.filter(\.isArchivedSimulation)
+        let other = archives.filter { !$0.isArchivedSimulation }
+        let quotas = archiveQuotas(machine)
+        return VStack(alignment: .leading, spacing: 8) {
+            if let size = machine.knownArchiveBytes, let measured = machine.measuredArchives {
+                Text("\(bytes(size)) measured across \(measured.formatted()) of \(machine.archivedRuns.formatted()) archive records")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if !archives.isEmpty {
+                Text("Archive volume unrecorded").font(.caption).foregroundStyle(.secondary)
+            }
+            if !quotas.isEmpty {
+                DisclosureGroup("HPSS quota by project") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(quotas, id: \.scope) { quota in
+                            quotaReading(scope: quota.scope, used: quota.usedBytes, limit: quota.limitBytes)
+                        }
+                        if let date = displayDate(remoteQuotas.results[machine.id]?.observedAt, includeTime: true) {
+                            Text("Quota checked \(date)").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.caption)
+            } else if machine.id == "perlmutter" && !isDemo {
+                Text("HPSS quota unavailable").font(.caption).foregroundStyle(.secondary)
+            }
+            if simulations.isEmpty {
+                Text("No archived simulations recorded.").font(.callout).foregroundStyle(.secondary)
+            } else {
+                sectionTitle("Archived simulations")
+                archiveList(simulations)
+            }
+            if !other.isEmpty {
+                sectionTitle("Other archive records")
+                archiveList(other)
+            }
+        }
+    }
+
+    private func archiveList(_ archives: [StorageRecord]) -> some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(archives) { archive in
+                if archive.id != archives.first?.id { rowDivider }
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 8) {
+                        pathLine("Source directory", archive.path)
+                        if let path = archive.archivePath { pathLine("Archive location", path) }
+                        if let size = archive.sizeBytes { detailLine("Measured archive size", bytes(size)) }
+                        if let note = archive.note, note != "Archive recorded" {
+                            Text(note).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 7)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(archive.name).font(.system(size: 12, weight: .medium)).lineLimit(2)
+                        let details = [archive.archiveKindLabel, displayDate(archive.observedAt)].compactMap { $0 }
+                        if !details.isEmpty {
+                            Text(details.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(panelFill, in: RoundedRectangle(cornerRadius: 10))
     }
 
     @ViewBuilder
     private func detailContent(_ detail: Detail, in snapshot: Snapshot) -> some View {
         switch detail {
-        case .campaign(let uid):
-            if let campaign = snapshot.campaigns.first(where: { $0.uid == uid }) {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(campaign.name).font(.title2.weight(.semibold))
-                    statusPill(campaign.state)
-                }
-                let alerts = snapshot.alerts.filter { $0.campaignUid == uid }
-                ForEach(alerts) { alert in
-                    alertRow(alert)
-                        .background(amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                }
-                VStack(alignment: .leading, spacing: 9) {
-                    sectionTitle("Recorded \(campaign.countKind ?? "activity")")
-                    detailLine("Running", campaign.running?.formatted() ?? "Unknown")
-                    detailLine("Pending", campaign.pending?.formatted() ?? "Unknown")
-                    detailLine("Completed", campaign.completed?.formatted() ?? "Unknown")
-                    if let count = campaign.attention, count > 0 {
-                        detailLine("Recorded issues", count.formatted())
-                    }
-                    detailLine("Machine", campaign.machines.isEmpty ? "Unspecified" : campaign.machines.joined(separator: ", "))
-                    if let date = displayDate(campaign.updatedAt) { detailLine("Last record update", date) }
-                    if let date = displayDate(campaign.checkedAt) { detailLine("Last status observation", date) }
-                }
-                .padding(12)
-                .background(panelFill, in: RoundedRectangle(cornerRadius: 10))
-                if alerts.isEmpty, let message = campaign.message {
-                    Text(message).font(.callout).foregroundStyle(.secondary)
-                }
-                if let path = campaign.databasePath { pathLine("Campaign database", path) }
-                if let path = campaign.profilePath { pathLine("Campaign profile", path) }
-            } else {
-                Text("This campaign is no longer in the registry.").foregroundStyle(.secondary)
-            }
         case .machine(let id):
             if let machine = snapshot.machines.first(where: { $0.id == id }) {
                 HStack {
@@ -470,7 +1239,133 @@ struct Dashboard: View {
             }
         case .archiveQueue:
             archiveQueueView(snapshot)
+        case .remoteSync:
+            if let batch = statusSync.batch {
+                Text("Remote sync details").font(.title2.weight(.semibold))
+                ForEach(batch.targets) { target in
+                    if let result = batch.results[target.id] {
+                        VStack(alignment: .leading, spacing: 8) {
+                            sectionTitle(target.campaignName)
+                            statusSyncResult(result, campaignUID: target.campaignUID, source: target.source,
+                                             canConnect: !batch.isRunning)
+                        }
+                        .padding(12)
+                        .background(panelFill, in: RoundedRectangle(cornerRadius: 10))
+                    } else if statusSync.operations[target.campaignUID] == target.source {
+                        VStack(alignment: .leading, spacing: 8) {
+                            sectionTitle(target.campaignName)
+                            HStack(spacing: 7) {
+                                ProgressView().controlSize(.small).accessibilityHidden(true)
+                                Text(target.source.progressLabel).font(.caption)
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    private func statusCheckRunning(_ campaign: CampaignSnapshot) -> Bool {
+        statusSync.operations[campaign.uid] != nil || statusSync.batch?.isRunning == true
+    }
+
+    @ViewBuilder
+    private func campaignCheckMenu(_ campaign: CampaignSnapshot) -> some View {
+        let sources = StatusSyncSource.allCases.filter { campaign.supportsSyncSource($0) }
+        if statusSync.operations[campaign.uid] != nil {
+            ProgressView().controlSize(.small).padding(.trailing, 11)
+                .accessibilityLabel("Checking campaign status")
+        } else if !sources.isEmpty {
+            Menu {
+                ForEach(sources, id: \.self) { source in
+                    Button(source.actionTitle) {
+                        statusSync.refresh(campaignUID: campaign.uid, source: source)
+                    }
+                }
+            } label: {
+                Label("Check status", systemImage: "arrow.clockwise")
+                    .labelStyle(.iconOnly)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .controlSize(.small)
+            .padding(.trailing, 10)
+            .disabled(statusCheckRunning(campaign))
+            .help("Check campaign status")
+            .accessibilityLabel("Check status for \(campaign.name)")
+        }
+    }
+
+    private func statusSyncResult(_ result: StatusSyncResult, campaignUID: String, source: StatusSyncSource,
+                                  canConnect: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(source.resultTitle).fontWeight(.medium)
+                Spacer(minLength: 0)
+                if result.state == "connect_required" {
+                    Button("Connect…") {
+                        connectForStatusSync(campaignUID: campaignUID, source: source, result: result)
+                    }
+                    .disabled(!canConnect)
+                    .help("Open Terminal to connect to \(source.machineName)")
+                    .accessibilityLabel("Connect to \(source.machineName)")
+                }
+            }
+            if let counts = statusSyncCounts(result) {
+                Text(counts).monospacedDigit().foregroundStyle(.secondary)
+            }
+            if !result.message.isEmpty {
+                Text(result.message)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if let changes = result.changes, !changes.isEmpty {
+                DisclosureGroup("\(changes.count) saved status changes") {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(changes) { change in
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(change.name)
+                                Spacer(minLength: 8)
+                                Text("\(change.previousStatus) → \(change.status)")
+                                    .foregroundStyle(.secondary)
+                                    .layoutPriority(1)
+                            }
+                            .help(change.evidence ?? "")
+                        }
+                    }
+                    .padding(.top, 5)
+                }
+            }
+        }
+        .font(.caption)
+    }
+
+    private func statusSyncCounts(_ result: StatusSyncResult) -> String? {
+        var counts: [String] = []
+        if let applied = result.applied, let recorded = result.recorded, recorded > 0 {
+            counts += ["\(applied) changed", "\(recorded) observations saved"]
+        } else if let checked = result.checked, checked > 0 {
+            counts.append("\(checked) checked")
+        }
+        if let unverified = result.unverified, unverified > 0 {
+            counts.append("\(unverified) unverified")
+        } else if let skipped = result.skipped, skipped > 0 {
+            counts.append("\(skipped) skipped")
+        }
+        return counts.isEmpty ? nil : counts.joined(separator: " · ")
+    }
+
+    private func connectForStatusSync(campaignUID: String, source: StatusSyncSource, result: StatusSyncResult) {
+        guard let login = remoteQuotas.openLogin(machineID: source.machineID, sshHost: result.sshHost,
+                                                connectArgs: result.connectArgs) else { return }
+        let message = login.opened
+            ? "Finish signing in, then retry the check."
+            : "Open Terminal and run \(login.command), then retry the check."
+        statusSync.updateConnectionMessage(
+            campaignUID: campaignUID, source: source,
+            message: source == .polaris ? message : "\(message) Renew your NERSC SSH certificate with sshproxy if needed."
+        )
     }
 
     private func counter(_ name: String, _ value: Int, icon: String, color: Color, filter target: CampaignFilter) -> some View {
@@ -484,12 +1379,13 @@ struct Dashboard: View {
                     Text(name).foregroundStyle(.secondary)
                 }
                 .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
                 Text(value.formatted())
                     .font(.system(size: 25, weight: .semibold, design: .rounded))
                     .monospacedDigit()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 9)
             .padding(.vertical, 8)
             .background(color.opacity(selected ? 0.18 : 0.085), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(color.opacity(selected ? 0.5 : 0), lineWidth: 1))
@@ -501,8 +1397,15 @@ struct Dashboard: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func campaignRow(_ campaign: CampaignSnapshot) -> some View {
+    private func campaignRow(_ campaign: CampaignSnapshot, alerts: [SnapshotAlert],
+                             expanded: Bool, needsReview: Bool) -> some View {
         HStack(spacing: 8) {
+            if needsReview {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(amber)
+                    .accessibilityLabel("Needs attention")
+            }
             VStack(alignment: .leading, spacing: 3) {
                 Text(campaign.name)
                     .font(.system(size: 12, weight: .medium))
@@ -512,66 +1415,194 @@ struct Dashboard: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if needsReview, let reason = campaignReviewSummary(campaign, alerts: alerts) {
+                    Text(reason)
+                        .font(.system(size: 11))
+                        .foregroundStyle(amber)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
             }
             Spacer(minLength: 4)
-            statusPill(campaign.state)
-            chevron
+            statusPill(displayedStatus(campaign))
+            campaignChevron(expanded)
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
         .contentShape(Rectangle())
     }
 
-    private func alertRow(_ alert: SnapshotAlert, campaignName: String? = nil) -> some View {
+    private func campaignReviewSummary(_ campaign: CampaignSnapshot, alerts: [SnapshotAlert]) -> String? {
+        var reasons: [String] = []
+        if let stale = campaign.stale, stale > 0 {
+            reasons.append("\(stale.formatted()) stale \(campaign.countKind ?? "records")")
+        }
+        if let count = campaign.attention, count > 0 {
+            reasons.append("\(count.formatted()) to review")
+        }
+        if let results = statusSync.results[campaign.uid] {
+            for source in StatusSyncSource.allCases {
+                guard campaign.supportsSyncSource(source), let result = results[source], result.needsReview else { continue }
+                if result.state == "connect_required" {
+                    reasons.append("\(source.machineName) sign-in needed")
+                } else if (campaign.stale ?? 0) == 0, let count = result.unverified ?? result.skipped, count > 0 {
+                    reasons.append("\(source.machineName) · \(count.formatted()) unverified")
+                } else if reasons.isEmpty {
+                    reasons.append("\(source.machineName) check needs review")
+                }
+            }
+        }
+        return reasons.isEmpty ? (alerts.first?.detail ?? campaign.message) : reasons.joined(separator: " · ")
+    }
+
+    private func alertRow(_ alert: SnapshotAlert) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.circle.fill")
                 .font(.system(size: 13))
                 .foregroundStyle(amber)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(campaignName ?? alert.title).font(.system(size: 12, weight: .semibold))
-                Text(campaignName == nil ? alert.detail : "\(alert.title) · \(alert.detail)")
+                Text(alert.title).font(.system(size: 12, weight: .semibold))
+                Text(alert.detail)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .lineLimit(campaignName == nil ? nil : 2)
             }
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
-            if campaignName != nil { chevron.padding(.top, 3) }
         }
         .padding(10)
         .contentShape(Rectangle())
     }
 
     private func machineCard(_ machine: MachineSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let expanded = expandedMachines.contains(machine.id)
+        let archivesExpanded = expandedArchives.contains(machine.id)
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
-                Button {
-                    storageFilter = .remote
-                    detail = .machine(machine.id)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "externaldrive")
-                            .foregroundStyle(accent)
-                            .accessibilityHidden(true)
-                        Text(machine.name).font(.system(size: 13, weight: .semibold))
-                        chevron
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Open \(machine.name) storage")
+                Image(systemName: "externaldrive")
+                    .foregroundStyle(accent)
+                    .accessibilityHidden(true)
+                Text(machine.name).font(.system(size: 13, weight: .semibold))
                 quotaRefreshButton(machine)
-                Spacer()
             }
-            Text("\(machine.remoteRuns.formatted()) remote runs · \(machine.archivedRuns.formatted()) archive entries")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            quotaReadings(machine, compact: true)
+            filesystemSummary(machine, expanded: expanded)
             quotaFeedback(machine)
+            if expanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    quotaReadings(machine)
+                    HStack(spacing: 12) {
+                        Button("Remote runs (\(machine.remoteRuns.formatted()))") {
+                            storageFilter = .remote
+                            detail = .machine(machine.id)
+                        }
+                        Button("Measurements (\(machine.measuredRuns.formatted()))") {
+                            storageFilter = .disk
+                            detail = .machine(machine.id)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+                .padding(.leading, 16)
+                .padding(.vertical, 4)
+            }
+            archiveSummary(machine, expanded: archivesExpanded)
+            if archivesExpanded {
+                archiveDetails(machine)
+                    .padding(.leading, 16)
+                    .padding(.top, 4)
+            }
         }
         .padding(11)
         .background(panelFill, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func filesystemSummary(_ machine: MachineSnapshot, expanded: Bool) -> some View {
+        let quotas = StorageQuotaSummary.summaries(machine: machine, remote: isDemo ? nil : remoteQuotas.results[machine.id])
+        return HStack(spacing: 7) {
+            storageDisclosureButton("Filesystem", icon: "folder", expanded: expanded,
+                                    accessibilityLabel: "\(machine.name) filesystem details") {
+                if expanded { expandedMachines.remove(machine.id) }
+                else { expandedMachines.insert(machine.id) }
+            }
+            HStack(spacing: 12) {
+                ForEach(quotas, id: \.label) { summary in quotaSummary(summary) }
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 11))
+        .padding(.leading, 16)
+        .padding(.vertical, 2)
+    }
+
+    private func archiveQuotas(_ machine: MachineSnapshot) -> [RemoteQuota] {
+        guard !isDemo else { return [] }
+        return remoteQuotas.results[machine.id]?.quotas.filter(\.isArchive) ?? []
+    }
+
+    private func archiveSummary(_ machine: MachineSnapshot, expanded: Bool) -> some View {
+        let recorded = "\(machine.archivedRuns.formatted()) recorded"
+        let volume = machine.knownArchiveBytes.map { "\(bytes($0, maximumFractionDigits: 0)) measured" }
+        let quotas = archiveQuotas(machine)
+        let maxUsage = quotas.compactMap(\.usageFraction).max()
+        let usage = maxUsage.map { fraction in
+            let percent = fraction.formatted(.percent.precision(.fractionLength(0...1)))
+            return quotas.count > 1 ? "HPSS max \(percent)" : "HPSS \(percent)"
+        }
+        return HStack(spacing: 7) {
+            storageDisclosureButton("Archives", icon: "archivebox", expanded: expanded,
+                                    accessibilityLabel: "\(machine.name) archives") {
+                if expanded { expandedArchives.remove(machine.id) }
+                else { expandedArchives.insert(machine.id) }
+            }
+            Text(recorded).foregroundStyle(.secondary)
+            if let volume { Text(volume).foregroundStyle(.secondary) }
+            if let usage { Text(usage).foregroundStyle((maxUsage ?? 0) >= 0.9 ? amber : .secondary) }
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 11))
+        .monospacedDigit()
+        .lineLimit(1)
+        .minimumScaleFactor(0.9)
+        .padding(.leading, 16)
+        .padding(.vertical, 2)
+    }
+
+    private func storageDisclosureButton(
+        _ title: String, icon: String, expanded: Bool, accessibilityLabel: String, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Label(title, systemImage: icon).fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 4)
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 8, weight: .semibold))
+                    .frame(width: 9)
+                    .accessibilityHidden(true)
+            }
+            .frame(width: 92)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+    }
+
+    private func quotaSummary(_ summary: StorageQuotaSummary) -> some View {
+        let fraction = summary.reading?.usageFraction
+        let percent = fraction.map { $0.formatted(.percent.precision(.fractionLength(0))) }
+        return HStack(spacing: 4) {
+            Text(summary.label).foregroundStyle(.secondary)
+            Text(percent ?? "—").fontWeight(.semibold).monospacedDigit()
+                .foregroundStyle((fraction ?? 0) >= 0.9 ? amber : .primary)
+        }
+        .font(.system(size: 11))
+        .help(summary.reading.map { "\($0.scope) · \(bytes($0.usedBytes)) of \(bytes($0.limitBytes))\(summary.isRecorded ? " · Recorded quota" : "")" }
+            ?? "\(summary.label) quota unavailable")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(summary.label)
+        .accessibilityValue(percent ?? "Quota unavailable")
     }
 
     private func machineDetails(_ machine: MachineSnapshot) -> some View {
@@ -579,11 +1610,11 @@ struct Dashboard: View {
             sectionTitle(machine.storageScope.map { "\($0) storage" } ?? "Recorded storage")
             detailLine("Remote runs", machine.remoteRuns.formatted())
             detailLine("Archive entries", machine.archivedRuns.formatted())
-            detailLine("Recorded disk usage", machine.knownBytes.map(bytes) ?? "Unknown")
+            detailLine("Recorded disk usage", machine.knownBytes.map { bytes($0) } ?? "Unknown")
             if machine.knownBytes != nil, let date = displayDate(machine.updatedAt) {
                 detailLine("Disk measurement recorded", date)
             }
-            quotaReadings(machine, compact: false)
+            quotaReadings(machine)
             quotaFeedback(machine)
         }
         .padding(12)
@@ -612,29 +1643,28 @@ struct Dashboard: View {
     }
 
     @ViewBuilder
-    private func quotaReadings(_ machine: MachineSnapshot, compact: Bool) -> some View {
+    private func quotaReadings(_ machine: MachineSnapshot) -> some View {
         let remote = isDemo ? nil : remoteQuotas.results[machine.id]
-        if let remote, !remote.quotas.isEmpty {
-            let quotas = compact ? Array(remote.quotas.prefix(1)) : remote.quotas
+        let diskQuotas = (remote?.quotas ?? []).filter { !$0.isArchive }
+        let recorded = StorageQuotaSummary.summaries(machine: machine, remote: remote)
+            .first { $0.isRecorded }?.reading
+        if !diskQuotas.isEmpty {
+            let quotas = diskQuotas.sorted { $0.isHome && !$1.isHome }
             ForEach(Array(quotas.enumerated()), id: \.offset) { _, quota in
                 quotaReading(scope: quota.scope, used: quota.usedBytes, limit: quota.limitBytes)
             }
-            HStack(spacing: 8) {
-                if let date = displayDate(remote.observedAt, includeTime: true) {
-                    Text("Quota checked \(date)")
-                }
-                if compact && remote.quotas.count > 1 {
-                    Text("\(remote.quotas.count - 1) more in details")
-                }
+            if let date = displayDate(remote?.observedAt, includeTime: true) {
+                Text("Quota checked \(date)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-        } else if let used = machine.quotaUsedBytes, let limit = machine.quotaLimitBytes, limit > 0 {
-            quotaReading(scope: machine.storageScope ?? "Quota", used: used, limit: limit)
+        }
+        if let recorded {
+            quotaReading(scope: recorded.scope, used: recorded.usedBytes, limit: recorded.limitBytes)
             if let date = displayDate(machine.updatedAt) {
                 Text("Quota recorded \(date)").font(.caption2).foregroundStyle(.secondary)
             }
-        } else {
+        } else if diskQuotas.isEmpty {
             Text("Quota unknown").font(.system(size: 11)).foregroundStyle(.secondary)
         }
     }
@@ -896,14 +1926,28 @@ struct Dashboard: View {
         }
     }
 
-    private func needsReview(_ campaign: CampaignSnapshot, in alerts: [SnapshotAlert]) -> Bool {
-        campaign.needsReview || alerts.contains { $0.campaignUid == campaign.uid }
+    private func displayedStatus(_ campaign: CampaignSnapshot) -> String {
+        switch filter {
+        case .running where (campaign.running ?? 0) > 0: "running"
+        case .pending where (campaign.pending ?? 0) > 0: "pending"
+        default: campaign.state
+        }
     }
 
     private func activity(_ campaign: CampaignSnapshot) -> String {
-        var parts = campaign.machines
-        if let running = campaign.running, running > 0 { parts.append("\(running) running") }
-        if let pending = campaign.pending, pending > 0 { parts.append("\(pending) pending") }
+        var counts: [String] = []
+        if filter != .pending, let running = campaign.running, running > 0 {
+            counts.append("\(running.formatted()) running")
+        }
+        if filter != .running, let pending = campaign.pending, pending > 0 {
+            counts.append("\(pending.formatted()) pending")
+        }
+        if let successful = campaign.successful, successful > 0 { counts.append("\(successful.formatted()) successful") }
+        if let dismissed = campaign.dismissed, dismissed > 0 { counts.append("\(dismissed.formatted()) dismissed") }
+        if campaign.successful == nil, campaign.state == "completed", let completed = campaign.completed, completed > 0 {
+            counts.append("\(completed.formatted()) completed")
+        }
+        let parts = filter.focusesActivity ? counts + campaign.machines : campaign.machines + counts
         if parts.isEmpty {
             if campaign.state == "unavailable" { return "Campaign records unavailable" }
             if let completed = campaign.completed, completed > 0 { return "\(completed) completed" }
@@ -912,18 +1956,20 @@ struct Dashboard: View {
         return parts.joined(separator: " · ")
     }
 
-    private func statusPill(_ state: String) -> some View {
+    private func statusPill(_ state: String, title: String? = nil) -> some View {
         let label: String
         let color: Color
         switch state {
         case "running": (label, color) = ("Running", accent)
         case "pending": (label, color) = ("Pending", blue)
+        case "completed": (label, color) = ("Completed", accent)
+        case "dismissed": (label, color) = ("Dismissed", Color.secondary)
         case "attention": (label, color) = ("Review", amber)
         case "unavailable": (label, color) = ("Unavailable", Color.secondary)
         case "idle": (label, color) = ("Idle", Color.secondary)
         default: (label, color) = ("Unknown", Color.secondary)
         }
-        return Text(label)
+        return Text(title ?? label)
             .font(.system(size: 10, weight: .medium))
             .foregroundStyle(color)
             .padding(.horizontal, 7)
@@ -935,9 +1981,14 @@ struct Dashboard: View {
         scheme == .dark ? .white.opacity(0.055) : .black.opacity(0.035)
     }
 
+    private var expandedCampaignFill: Color {
+        scheme == .dark ? Color(red: 0.97, green: 0.94, blue: 0.87).opacity(0.11) :
+            Color(red: 1, green: 0.99, blue: 0.96)
+    }
+
     private var rowDivider: some View { Divider().padding(.horizontal, 11) }
-    private var chevron: some View {
-        Image(systemName: "chevron.right")
+    private func campaignChevron(_ expanded: Bool) -> some View {
+        Image(systemName: expanded ? "chevron.down" : "chevron.right")
             .font(.system(size: 9, weight: .semibold))
             .foregroundStyle(.tertiary)
             .accessibilityHidden(true)
@@ -966,12 +2017,13 @@ struct Dashboard: View {
         }
     }
 
-    private func bytes(_ value: Int64) -> String {
+    private func bytes(_ value: Int64, maximumFractionDigits: Int = 2) -> String {
         let units: [UnitInformationStorage] = [.tebibytes, .gibibytes, .mebibytes, .kibibytes, .bytes]
         let measurement = Measurement(value: Double(value), unit: UnitInformationStorage.bytes)
         let unit = units.first { measurement.converted(to: $0).value >= 1 } ?? .bytes
         return measurement.converted(to: unit).formatted(
-            .measurement(width: .abbreviated, usage: .asProvided, numberFormatStyle: .number.precision(.fractionLength(0...2)))
+            .measurement(width: .abbreviated, usage: .asProvided,
+                         numberFormatStyle: .number.precision(.fractionLength(0...maximumFractionDigits)))
         )
     }
 

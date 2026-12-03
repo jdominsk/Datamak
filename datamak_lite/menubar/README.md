@@ -8,20 +8,33 @@ On macOS 14 or later with Python 3.10 or later and the Xcode Command Line Tools,
 ./datamak_lite/menubar/launch.sh
 ```
 
-Hover over the Datamak icon for a status summary, then click it to open the panel. A ring marks changes since your last visit. A dot signals something to review. Use **Hide** to dismiss the panel and keep Datamak running. Right-click the icon to find **Quit Datamak Lite**. The app checks the local catalog every minute while it runs. Click the refresh icon to check immediately.
+Hover over the Datamak icon for a status summary, then click it to open the panel. A ring marks changes since your last visit. A dot signals something to review. Use **Hide** to dismiss the panel and keep Datamak running. Right-click the icon to find **Quit Datamak Lite**. The app checks the local catalog every minute while it runs. Click the dashboard’s refresh icon or press **⌘R** to reload local records and fetch quotas for the supported machines shown in **Storage**.
 
-- **Campaigns** shows running and pending work as last recorded in the registered Datamak Lite databases. Click a counter to filter the list or a campaign to see its details.
-- **Storage** groups recorded remote paths by machine. Click a machine to browse run paths, archive entries, and recorded sizes. Quotas carry an observation date when available.
+Click **Sync remote** at the top right to update simulation statuses across
+supported registered campaigns. Datamak first checks eligible Perlmutter run
+folders and Slurm, then remote Perlmutter GX pool databases and registered
+Polaris PBS jobs. The dashboard reloads the local catalog as each check saves
+verified observations, even while other checks are running. The sync summary
+counts individual checks. The **To review** tile counts campaigns with catalog issues or
+unresolved remote checks. Expand a campaign for results from each source
+and the **Connect…** button when SSH sign-in is needed.
+
+- **Campaigns** groups work under **Running**, **Pending**, **To review**, and **Completed**. The highlighted row states what needs review. Expand it to see simulations in the same scroll area, with status and simulation-type filters. In **To review**, the simulation list opens on **Needs review**. The row's **Check status** menu runs available checks. **Details** shows recorded counts, files, and check results.
+- **Storage** opens with each machine collapsed. Click **Filesystem** for quota details and remote runs or **Archives** for the archive records directly on that card. Measured archive volume can cover only part of the catalog.
 
 Click the refresh icon beside a machine in **Storage** to query its quota.
 Datamak uses the existing SSH configuration and shares an authenticated connection
 when one is available. If sign-in is needed, choose **Connect…**, finish signing
 in through Terminal, then click Refresh again. A successful check is cached
-locally with its observation time and filesystem or project scope.
+locally with its observation time and filesystem or project scope. Perlmutter
+refresh also checks HPSS quota by project. The archive row shows the highest
+reported HPSS percentage when several projects are available.
 
 Use `./datamak_lite/menubar/launch.sh --window` to see your registered campaigns in a standalone window, or `./datamak_lite/menubar/launch.sh --demo` to explore a sample scheduler mismatch and storage records. Use `--build-only` to build the app without opening it. From the workspace root, reopen the dashboard with `open "tmp/datamak-menubar/Datamak Lite Dashboard.app"` or double-click it in Finder.
 
-The prototype uses the campaign registry under `$DATAMAK_HOME` or `~/.datamak`. `DATAMAK_LITE_ROOT` selects the Datamak Lite checkout and `DATAMAK_PYTHON` selects the Python interpreter. The app reads local metadata and flags recorded running or queued activity for review when its last observation is missing or older than 24 hours. Live HPC checks and catalog updates are future work.
+Drag the grip at the bottom of the menu bar panel to change its height.
+
+The prototype uses the campaign registry under `$DATAMAK_HOME` or `~/.datamak`. `DATAMAK_LITE_ROOT` selects the Datamak Lite checkout and `DATAMAK_PYTHON` selects the Python interpreter. The app reads local metadata and flags recorded running or queued activity for review when its last observation is missing or older than 24 hours.
 
 ## Developer and User builds
 
@@ -71,9 +84,19 @@ The menu bar should answer two questions quickly. What changed since I last look
 
 Show running simulations, queued jobs, and cases ready for a worker at the campaign level. A campaign can share a pool with another campaign, so use direct campaign membership for case counts and list a shared allocation only once in the scheduler view. Show the source and observation time for each status.
 
-Start with one manual **Check Perlmutter** action and then extend the same interface to Polaris and Aurora. Use one read-only scheduler check per machine, followed by accounting lookups for tracked jobs that have left the queue. The existing Perlmutter GUI has Slurm parsing and connection code to draw from. Link observations by machine and recorded job or array task ID. Read pool snapshots for worker claims and case results. A scheduler reports the allocation or job, and a pool reports individual cases.
+A campaign appears under **Completed** when all its tracked work has a successful or explicitly dismissed outcome. Expand a simulation and choose **Dismiss…** to record a reviewed failure or an attempt you are putting aside. **Reopen** clears the dismissal. The dashboard shows successful and dismissed counts separately and preserves each simulation's original status. A current running or queued job remains active. A new job ID or fresh observation of active work restores an attempt to the active list.
 
-Flag a mismatch when a newer observation and the catalog disagree about the same run or attempt. For example, a confirmed time limit in scheduler accounting alongside a catalogued running status warrants review. A job missing from the active queue calls for an accounting check. Show unknown or stale evidence when a host is unavailable, history has expired, or a match is uncertain. Let the user review the proposed change before running the existing campaign refresh workflow.
+Pools and individual simulations share the same list. A **Pool** badge identifies a row that shows the recorded scan goal and expands to its linked simulations. **Dismiss in pool…** shows the number of eligible simulations in the current campaign, including those hidden by filters. The action records the same reason for those members in one update. Current activity and successful outcomes retain their existing decisions.
+
+For a Perlmutter GX campaign, choose **Check Perlmutter status** from the row's **Check status** menu. The check reuses the same SSH connection as quota refresh and reads the worker databases registered for that campaign. It skips cases it cannot match exactly and running claims it cannot confirm against Slurm. It uses the GX Python environment at `~/.conda/envs/gxenv/bin/python` on Perlmutter and transfers only status metadata.
+
+Choose **Verify simulation folders** to check simulations recorded as running or pending independently of the worker databases. Datamak reads registered logs and checks live Slurm state when the recorded job ID and working directory both match. It can also verify an interrupted step from Slurm accounting when the case log names the step or when Slurm records both exact output paths and the times match the recorded attempt. Missing or inconclusive evidence counts as unverified.
+
+Both checks save verified observations to the local catalog and refresh the campaign when they finish. Open **Details** and expand the saved changes to see each old and new status. Hover over a change to see the evidence. The remote checks read metadata on Perlmutter and return only status metadata.
+
+On **Campaigns**, **Polaris connected** indicates an SSH connection the app can reuse. Choose **Check Polaris status** from the row's **Check status** menu to refresh runs with a current PBS job ID. Datamak checks the active queue and retained job history, then saves verified statuses automatically. Missing or ambiguous jobs count as unverified.
+
+Extend the same interface to Aurora. Use read-only accounting lookups for tracked jobs that have left the queue and flag mismatches for review. A scheduler reports the allocation or job, and a pool reports individual cases.
 
 ### Storage and archive review
 

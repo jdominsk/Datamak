@@ -97,6 +97,7 @@ private final class MenuBarState: ObservableObject {
     @Published var lastChecked: Date?
     @Published var hasChanges = false
     @Published var archiveQueueReadError: String?
+    @Published var presentation = 0
 }
 
 private struct MenuBarContent: View {
@@ -106,14 +107,15 @@ private struct MenuBarContent: View {
     let onHide: () -> Void
     let archiveQueue: ArchiveQueue
     let remoteQuotas: RemoteQuotaStore
-    let resizesVertically: Bool
+    let statusSync: StatusSyncStore
+    let resizePanel: ((CGFloat) -> Void)?
 
     var body: some View {
         Dashboard(snapshot: state.snapshot, error: state.error, isRefreshing: state.isRefreshing,
                   isDemo: isDemo, lastChecked: state.lastChecked, hasChanges: state.hasChanges,
                   onRefresh: onRefresh, onHide: onHide, archiveQueue: archiveQueue,
                   archiveQueueReadError: state.archiveQueueReadError, remoteQuotas: remoteQuotas,
-                  resizesVertically: resizesVertically)
+                  statusSync: statusSync, presentation: state.presentation, resizePanel: resizePanel)
     }
 }
 
@@ -123,6 +125,9 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate, NSPopoverD
     private let reader = SnapshotReader(bundle: .main)
     private lazy var archiveQueue = ArchiveQueue(isDemo: reader.isDemo)
     private lazy var remoteQuotas = RemoteQuotaStore(bundle: .main, python: reader.python, enabled: !reader.isDemo)
+    private lazy var statusSync = StatusSyncStore(
+        bundle: .main, python: reader.python, liteRoot: reader.liteRoot, configDirectory: reader.configDirectory
+    ) { [weak self] in self?.refreshAfterStatusSync() }
     private lazy var appUpdate = AppUpdate(
         bundle: .main, python: reader.python, liteRoot: reader.liteRoot,
         configDirectory: reader.configDirectory, opensWindow: opensWindow
@@ -134,6 +139,8 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate, NSPopoverD
     private var statusItem: NSStatusItem?
     private var dashboardWindow: NSWindow?
     private var pollTimer: Timer?
+    private var pendingQuotaRefresh = false
+    private var pendingStatusSyncRefresh = false
     private var seenSnapshot: Snapshot?
     private var changedCampaignNames: [String] = []
 
@@ -143,12 +150,17 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate, NSPopoverD
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let content = MenuBarContent(state: state, isDemo: reader.isDemo, onRefresh: { [weak self] in
-            self?.refresh()
+            self?.refreshFromDashboard()
         }, onHide: { [weak self] in
             self?.hideDashboard()
-        }, archiveQueue: archiveQueue, remoteQuotas: remoteQuotas, resizesVertically: opensWindow)
+        }, archiveQueue: archiveQueue, remoteQuotas: remoteQuotas, statusSync: statusSync,
+           resizePanel: opensWindow ? nil : { [weak self] delta in self?.resizePopover(by: delta) })
         let controller = NSHostingController(rootView: content)
         if opensWindow {
+            if let iconURL = Bundle.main.url(forResource: "Datamak", withExtension: "icns"),
+               let icon = NSImage(contentsOf: iconURL) {
+                NSApp.applicationIconImage = icon
+            }
             controller.sizingOptions = [.minSize, .maxSize]
             let window = NSWindow(contentViewController: controller)
             let title = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Datamak Lite"
@@ -161,6 +173,7 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate, NSPopoverD
             installApplicationMenu(title: title)
             showDashboardWindow()
         } else {
+            controller.sizingOptions = []
             let item = NSStatusBar.system.statusItem(withLength: 31)
             if let button = item.button {
                 button.target = self
@@ -190,6 +203,7 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate, NSPopoverD
     }
 
     private func showDashboardWindow() {
+        state.presentation += 1
         dashboardWindow?.deminiaturize(nil)
         dashboardWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -201,6 +215,18 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         } else {
             popover.performClose(nil)
         }
+    }
+
+    private func resizePopover(by delta: CGFloat) {
+        let visibleHeight = (statusItem?.button?.window?.screen ?? NSScreen.main)?.visibleFrame.height
+        let maximum = visibleHeight.map { max(1, $0 - 16) } ?? Dashboard.defaultSize.height
+        let minimum = min(420, maximum)
+        let height = min(maximum, max(minimum, popover.contentSize.height + delta))
+        guard height != popover.contentSize.height else { return }
+        let animates = popover.animates
+        popover.animates = false
+        popover.contentSize = NSSize(width: Dashboard.defaultSize.width, height: height)
+        popover.animates = animates
     }
 
     private func installApplicationMenu(title: String) {
@@ -242,6 +268,8 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         if popover.isShown {
             hideDashboard()
         } else {
+            state.presentation += 1
+            resizePopover(by: 0)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: below)
             refresh()
         }
@@ -252,6 +280,11 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         state.hasChanges = false
         changedCampaignNames = []
         updateStatusItem()
+    }
+
+    private func refreshFromDashboard() {
+        pendingQuotaRefresh = true
+        refresh()
     }
 
     @objc private func refresh() {
@@ -269,6 +302,14 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         DispatchQueue.global(qos: .utility).async { [reader, weak self] in
             let result = Result { try reader.read() }
             DispatchQueue.main.async { [weak self] in self?.finishRefresh(result) }
+        }
+    }
+
+    private func refreshAfterStatusSync() {
+        if state.isRefreshing {
+            pendingStatusSyncRefresh = true
+        } else {
+            refresh()
         }
     }
 
@@ -378,7 +419,17 @@ private final class MenuBarDelegate: NSObject, NSApplicationDelegate, NSPopoverD
         case .failure(let error):
             state.error = error.localizedDescription
         }
+        if pendingQuotaRefresh {
+            pendingQuotaRefresh = false
+            for machine in state.snapshot?.machines ?? [] {
+                remoteQuotas.refresh(machineID: machine.id)
+            }
+        }
         updateStatusItem()
+        if pendingStatusSyncRefresh {
+            pendingStatusSyncRefresh = false
+            refresh()
+        }
     }
 
     private func campaignContent(_ snapshot: Snapshot) -> [CampaignSnapshot] {

@@ -87,11 +87,15 @@ mkdir -p "$contents/MacOS" "$contents/Resources"
     -module-cache-path "$build_dir/module-cache" \
     "$source_dir/DatamakMenuBar.swift" "$source_dir/Dashboard.swift" \
     "$source_dir/ArchiveQueue.swift" "$source_dir/AppUpdate.swift" \
-    "$source_dir/RemoteQuota.swift" \
+    "$source_dir/RemoteQuota.swift" "$source_dir/StatusSync.swift" \
     -o "$contents/MacOS/DatamakMenuBar"
 /bin/cp "$source_dir/snapshot.py" "$contents/Resources/snapshot.py"
+/bin/cp "$source_dir/Datamak.icns" "$contents/Resources/Datamak.icns"
 if ! "$demo"; then
-    /bin/cp "$source_dir/remote_quota.py" "$contents/Resources/remote_quota.py"
+    /bin/cp "$source_dir/remote_quota.py" "$source_dir/status_sync.py" "$source_dir/run_review.py" \
+        "$source_dir/status_sync_plan.py" "$source_dir/status_sync_apply.py" \
+        "$source_dir/status_sync_remote.py" "$source_dir/status_sync_folders.py" \
+        "$source_dir/status_sync_polaris.py" "$contents/Resources/"
 fi
 
 plist="$contents/Info.plist"
@@ -101,6 +105,7 @@ plist="$contents/Info.plist"
 /usr/bin/plutil -insert CFBundlePackageType -string APPL "$plist"
 /usr/bin/plutil -insert CFBundleName -string "$app_name" "$plist"
 /usr/bin/plutil -insert CFBundleDisplayName -string "$app_name" "$plist"
+/usr/bin/plutil -insert CFBundleIconFile -string Datamak.icns "$plist"
 /usr/bin/plutil -insert CFBundleVersion -string 1 "$plist"
 /usr/bin/plutil -insert CFBundleShortVersionString -string 0.1.0 "$plist"
 /usr/bin/plutil -insert LSMinimumSystemVersion -string 14.0 "$plist"

@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import posixpath
 import re
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -23,15 +24,22 @@ MACHINE_NAMES = {"perlmutter": "Perlmutter", "polaris": "Polaris", "aurora": "Au
 RUN_STATES = {
     "running": {"running", "running_from_pbs", "r"},
     "pending": {"pending", "queued", "queued_from_pbs", "submitted", "submitted_pending",
-                "torun", "wait", "waiting", "pd", "q"},
+                "torun", "restart", "wait", "waiting", "pd", "q"},
     "completed": {"success", "complete", "completed", "finished", "converged", "done"},
     "attention": {"error", "failed", "crashed", "interrupted", "stopped_walltime_limit",
                   "crashed_partial_output", "timeout", "cancelled", "canceled", "hold",
                   "started_then_stopped_before_f3d", "walltime_stopped_medium_debug_variant",
                   "walltime_stopped_xgca_outputs_present", "restart_available_output_missing"},
 }
+QUEUED_STATUSES = {"queued", "queued_from_pbs", "submitted", "submitted_pending", "pd", "q"}
+STATUS_DISPOSITIONS = {
+    "accepted_failure": "accepted_failure", "failure_accepted": "accepted_failure",
+    "put_aside": "put_aside", "set_aside": "put_aside",
+}
 NO_REMOTE_DIRECTORY = {"alias_symlink", "no_run_directory"}
 FOLLOW_UP_AFTER = timedelta(days=1)
+STATUS_SYNC_OBSERVATION = "remote_status_sync"
+SIMULATION_FILE_LIMIT = 8
 TIB = 1024**4
 GX_ARCHIVE_ROOT = "/pscratch/sd/j/jdominsk/GX"
 GX_FINGERPRINT_METHOD = "recursive_path_size_mtime_ns_symlink_sha256_v1"
@@ -83,7 +91,33 @@ def run_state(status: str) -> str:
     return next((state for state, keys in RUN_STATES.items() if normalized in keys), "other")
 
 
-def observation(metadata: dict[str, Any]) -> str | None:
+def run_presentation(status: str, metadata: dict[str, Any]) -> tuple[str, str | None]:
+    """Group explicit review decisions separately from operational status."""
+    state = run_state(status)
+    value = metadata.get("status_disposition", status)
+    if not isinstance(value, str):
+        return state, None
+    disposition = STATUS_DISPOSITIONS.get(re.sub(r"[\s_-]+", "_", value.strip().casefold()))
+    review = record(metadata.get("status_review"))
+    active = has_recorded_activity(status, metadata)
+    if review and "status_disposition" in metadata:
+        reviewed_at = utc_stamp(review.get("reviewed_at"))
+        observed_at = observation(metadata, status=status)
+        if (review.get("status") != status or review.get("job_id") != recorded_job_id(metadata, status)
+                or not reviewed_at or (active and observed_at and observed_at >= reviewed_at)):
+            return state, None
+    elif active:
+        return state, None
+    return ("completed", disposition) if disposition else (state, None)
+
+
+def campaign_state(counts: Counter[str]) -> str:
+    if counts["completed"] and counts["completed"] == sum(counts.values()):
+        return "completed"
+    return next((key for key in ("running", "pending", "attention") if counts[key]), "idle")
+
+
+def observation(metadata: dict[str, Any], *, status: str | None = None) -> str | None:
     dates = [metadata.get(key) for key in (
         "checked_at", "last_status_check_utc", "last_progress_check_utc", "status_observed_at",
         "status_observed_at_utc", "last_observed_at", "last_seen_at",
@@ -91,7 +125,32 @@ def observation(metadata: dict[str, Any]) -> str | None:
     last_check = record(metadata.get("last_status_check"))
     scheduler = record(metadata.get("scheduler"))
     dates.extend([last_check.get("observed_at_utc"), scheduler.get("checked_at")])
+    status_sync = record(metadata.get(STATUS_SYNC_OBSERVATION))
+    if status is not None and status_sync.get("local_status") == status:
+        dates.append(status_sync.get("observed_at"))
     return latest([utc_stamp(value) for value in dates])
+
+
+def has_recorded_activity(status: str, metadata: dict[str, Any]) -> bool:
+    scheduler = record(metadata.get(STATUS_SYNC_OBSERVATION))
+    return (run_state(status) == "running" or status.strip().casefold() in QUEUED_STATUSES
+            or (run_state(status) == "pending" and scheduler.get("local_status") == status
+                and scheduler.get("job_state") in ("PENDING", "Q", "W")))
+
+
+def stale_activity(
+    row: sqlite3.Row, metadata: dict[str, Any], now: datetime, *, jobs: bool = False,
+) -> bool:
+    status = row["status"]
+    observed = observation(metadata, status=status)
+    return bool((entity_location(row, metadata)[0] or observed or jobs)
+                and has_recorded_activity(status, metadata)
+                and (observed is None or datetime.fromisoformat(observed.replace("Z", "+00:00")) < now - FOLLOW_UP_AFTER))
+
+
+def review_version(row: sqlite3.Row) -> str:
+    fields = [row[key] for key in ("id", "type", "path", "status", "updated_at", "metadata_json")]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
 def machine_id(value: Any) -> str | None:
@@ -131,39 +190,194 @@ def entity_location(row: sqlite3.Row, metadata: dict[str, Any]) -> tuple[str | N
     return remote_location(metadata.get("remote_path") or metadata.get("remote_root") or row["path"], metadata)
 
 
+def recorded_simulation_kind(metadata: dict[str, Any]) -> str | None:
+    category = metadata.get("category")
+    if isinstance(category, str):
+        category = category.strip().casefold()
+        if category == "gx-r-replay" or category.startswith("gx-r-replay-"):
+            return "GX-R"
+        if re.match(r"(?:normal-gx|mygx|gx)-trac(?:e|er)(?:-|$)", category):
+            return "Tracer"
+    labels = {"gx": "GX", "gx-r": "GX-R", "gxr": "GX-R", "tracer": "Tracer",
+              "agik": "AGIK", "xgc": "XGC", "xgc1": "XGC1", "xgca": "XGCa"}
+    for key in ("code", "code_family"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            return labels.get(value.strip().casefold(), value.strip())
+    variant = metadata.get("variant")
+    return labels.get(variant.strip().casefold()) if isinstance(variant, str) else None
+
+
+def simulation_summary(
+    row: sqlite3.Row, kind: str | None, metadata: dict[str, Any], now: datetime,
+) -> dict[str, Any]:
+    state, disposition = run_presentation(row["status"], metadata)
+    stale = state in ("running", "pending") and stale_activity(row, metadata, now)
+    review = record(metadata.get("status_review"))
+    return {"uid": row["uid"], "name": row["name"], "kind": kind,
+            "status": row["status"], "state": state, "disposition": disposition,
+            "stale_activity": stale, "review_version": review_version(row),
+            "can_reopen": disposition is not None and "status_disposition" in metadata,
+            "can_dismiss": state != "completed" and (stale or not has_recorded_activity(row["status"], metadata)),
+            "review_note": review.get("note") if disposition and isinstance(review.get("note"), str) else None}
+
+
+def linked_pool_runs(
+    repo: LiteRepository, runs: list[sqlite3.Row], pool_ids: set[int],
+) -> dict[int, list[sqlite3.Row]]:
+    members = defaultdict(list)
+    if pool_ids:
+        for run in runs:
+            for relation in repo.outgoing_relations(run["id"]):
+                pool_id = relation["target_entity_id"]
+                if relation["relation_type"] == "member_of" and pool_id in pool_ids:
+                    members[pool_id].append(run)
+    return members
+
+
+def pool_review_version(members: list[dict[str, Any]]) -> str:
+    versions = sorted((run["uid"], run["review_version"], run["can_dismiss"]) for run in members)
+    return hashlib.sha256(json.dumps(versions).encode()).hexdigest()
+
+
+def pool_goal(row: sqlite3.Row, metadata: dict[str, Any]) -> str | None:
+    for field in ("scan_goal", "scan_motivation", "goal", "motivation", "purpose"):
+        value = metadata.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return row["description"].strip() or None
+
+
+def simulation_order(simulation: dict[str, Any]) -> tuple[int, str, str]:
+    order = {"running": 0, "pending": 1, "attention": 2, "completed": 3, "other": 4}
+    return order[simulation["state"]], simulation["name"].casefold(), simulation["uid"]
+
+
+def recorded_job_id(metadata: dict[str, Any], status: str) -> str | None:
+    scheduler = record(metadata.get("scheduler"))
+    remote = record(metadata.get(STATUS_SYNC_OBSERVATION))
+    values = (
+        remote.get("job_id") if remote.get("local_status") == status else None,
+        scheduler.get("current_job_id"), metadata.get("slurm_job_id"), metadata.get("pbs_job_id"),
+        metadata.get("job_id"), scheduler.get("job_id"), scheduler.get("last_job_id"),
+        metadata.get("last_slurm_job_id"),
+    )
+    for value in values:
+        if type(value) is int and value > 0:
+            return str(value)
+        if isinstance(value, str) and value.strip().casefold() not in {"", "0", "none", "unknown", "null", "-"}:
+            return value.strip()
+    return None
+
+
+def recorded_simulation_files(repo: ReadOnlyRepository, row_id: int) -> tuple[list[dict[str, str]], int]:
+    files = []
+    for artifact in repo.artifacts_for_entity(row_id):
+        kind, path = artifact["kind"], artifact["path"]
+        if not path or kind.startswith("planned_") or kind.endswith(("_directory", "_root")):
+            continue
+        info = object_json(artifact["metadata_json"])
+        if info.get("planned") is True:
+            continue
+        remote_observed = info.get("remote_exists") is True or (
+            info.get("remote_exists") is not False
+            and any(nonnegative_bytes(info.get(key)) is not None for key in ("stat_bytes", "remote_size_bytes"))
+        )
+        if artifact["exists_on_disk"] == 1 or remote_observed:
+            files.append({"id": str(artifact["id"]), "kind": kind, "path": path})
+    return files[:SIMULATION_FILE_LIMIT], len(files)
+
+
+def simulation_details(
+    repo: ReadOnlyRepository, row: sqlite3.Row, metadata: dict[str, Any], archive: dict[str, str],
+) -> dict[str, Any]:
+    machine, run_path = entity_location(row, metadata)
+    if not run_path:
+        recorded_path = metadata.get("remote_path") or metadata.get("remote_root") or row["path"]
+        if isinstance(recorded_path, str) and recorded_path.strip():
+            run_path = recorded_path.strip()
+    scientific_status = row["scientific_status"].strip()
+    if scientific_status.casefold() in {"", "candidate", "unknown", "not_evaluated"}:
+        scientific_status = None
+    files, file_count = recorded_simulation_files(repo, row["id"])
+    return {
+        "machine": MACHINE_NAMES.get(machine),
+        "run_path": run_path,
+        "updated_at": utc_stamp(row["updated_at"], sqlite=True),
+        "observed_at": observation(metadata, status=row["status"]),
+        "job_id": recorded_job_id(metadata, row["status"]),
+        "scientific_status": scientific_status,
+        "archive_path": archive.get("archive_path"),
+        "archive_state": archive.get("archive_state"),
+        "files": files,
+        "file_count": file_count,
+    }
+
+
 def campaign_details(
     entry: dict[str, Any],
     rows: list[sqlite3.Row],
     metadata: dict[int, dict[str, Any]],
     now: datetime,
+    repo: ReadOnlyRepository,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    counted = [row for row in rows if row["type"] in RUN_TYPES]
+    runs = [row for row in rows if row["type"] in RUN_TYPES]
+    pools = [row for row in rows if row["type"] in POOL_TYPES]
+    pool_kinds = {row["id"]: recorded_simulation_kind(metadata[row["id"]]) for row in pools}
+    members_by_pool = linked_pool_runs(repo, runs, set(pool_kinds))
+    member_kinds = defaultdict(set)
+    for pool_id, members in members_by_pool.items():
+        if pool_kinds[pool_id]:
+            for member in members:
+                member_kinds[member["id"]].add(pool_kinds[pool_id])
+    simulations = []
+    for row in runs:
+        kind = recorded_simulation_kind(metadata[row["id"]])
+        if kind is None and len(member_kinds[row["id"]]) == 1:
+            kind = next(iter(member_kinds[row["id"]]))
+        simulations.append(simulation_summary(row, kind, metadata[row["id"]], now))
+    by_uid = {simulation["uid"]: simulation for simulation in simulations}
+    groups = []
+    for pool in pools:
+        members = [by_uid[row["uid"]] for row in members_by_pool.get(pool["id"], [])]
+        if members:
+            groups.append({"uid": pool["uid"], "name": pool["name"],
+                           "goal": pool_goal(pool, metadata[pool["id"]]),
+                           "member_uids": [run["uid"] for run in sorted(members, key=simulation_order)],
+                           "review_version": pool_review_version(members)})
+    individual_kinds = {simulation["kind"] for simulation in simulations}
+    pool_only_kinds = {"GX-R", "Tracer"} - individual_kinds
+    simulation_pools = [
+        {**simulation_summary(row, pool_kinds[row["id"]], metadata[row["id"]], now),
+         "pool_goal": pool_goal(row, metadata[row["id"]])}
+        for row in pools if pool_kinds[row["id"]] in pool_only_kinds and row["id"] not in members_by_pool
+    ]
+
+    counted = runs
     kind = "runs"
     if not counted:
         counted = [row for row in rows if row["type"] == "job"]
         kind = "jobs"
     if not counted:
-        counted = [row for row in rows if row["type"] in POOL_TYPES]
+        counted = pools
         kind = "pools"
 
-    counts = Counter(run_state(row["status"]) for row in counted)
+    presentations = {row["id"]: run_presentation(row["status"], metadata[row["id"]]) for row in counted}
+    counts = Counter(state for state, _ in presentations.values())
+    dismissed = sum(disposition is not None for _, disposition in presentations.values())
     machines = sorted({
         MACHINE_NAMES[machine] for row in rows if row["type"] in RUN_TYPES | POOL_TYPES | {"job"}
         if (machine := entity_location(row, metadata[row["id"]])[0])
     })
-    state = next((key for key in ("running", "pending", "attention") if counts[key]), "idle")
-    cutoff = now - FOLLOW_UP_AFTER
+    state = campaign_state(counts)
     stale, active_dates, dates = 0, [], []
     for row in counted:
         info = metadata[row["id"]]
-        observed_at = observation(info)
+        observed_at = observation(info, status=row["status"])
         dates.append(observed_at)
-        status = row["status"].strip().lower()
-        queued = status in {"queued", "queued_from_pbs", "submitted", "submitted_pending", "pd", "q"}
-        has_remote_context = entity_location(row, info)[0] or observed_at or kind == "jobs"
-        if has_remote_context and (run_state(status) == "running" or queued):
+        if presentations[row["id"]][0] in ("running", "pending") and has_recorded_activity(row["status"], info):
             active_dates.append(observed_at)
-            stale += int(observed_at is None or datetime.fromisoformat(observed_at[:-1] + "+00:00") < cutoff)
+            stale += int(stale_activity(row, info, now, jobs=kind == "jobs"))
 
     alert = None
     if stale:
@@ -179,6 +393,10 @@ def campaign_details(
     result = {
         **entry,
         **{key: counts[key] if counted else None for key in RUN_STATES},
+        "successful": counts["completed"] - dismissed, "dismissed": dismissed, "stale": stale,
+        "simulations": sorted(simulations, key=simulation_order),
+        "pool_groups": sorted(groups, key=lambda group: (group["name"].casefold(), group["uid"])),
+        "simulation_pools": sorted(simulation_pools, key=simulation_order),
         "machines": machines,
         "updated_at": latest([utc_stamp(row["updated_at"], sqlite=True) for row in counted]),
         "checked_at": latest(active_dates or dates),
@@ -202,7 +420,7 @@ def storage_item(
     *, size: int | None = None, observed_at: str | None = None,
     archive_path: str | None = None, note: str | None = None,
     archive_state: str | None = None, archive_detail: str | None = None,
-    archive_plan_eligible: bool = False,
+    archive_plan_eligible: bool = False, archive_source_kind: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     item = {
         "id": f"{kind}:{path}",
@@ -220,6 +438,8 @@ def storage_item(
             archive_detail=archive_detail or "No archive is recorded for this run.",
             archive_plan_eligible=archive_plan_eligible,
         )
+    if archive_source_kind is not None:
+        item["archive_source_kind"] = archive_source_kind
     return machine, item
 
 
@@ -229,6 +449,14 @@ def directory_fingerprint(metadata: dict[str, Any]) -> str | None:
             and isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint)):
         return fingerprint
     return None
+
+
+def full_directory_revision(archive: dict[str, Any], archive_type: str) -> bool:
+    return (
+        archive_type == "hpss_archive_revision"
+        and archive.get("archive_policy") == "directory_snapshot"
+        and archive.get("verification_level") == "FULL_INVENTORY"
+    )
 
 
 def run_archive_evidence(
@@ -253,12 +481,7 @@ def run_archive_evidence(
 
     fingerprint = directory_fingerprint(archive)
     verified_at = utc_stamp(archive.get("verification_completed_at_utc"))
-    full_revision = (
-        archive_type == "hpss_archive_revision"
-        and archive.get("archive_policy") == "directory_snapshot"
-        and archive.get("verification_level") == "FULL_INVENTORY"
-    )
-    if not full_revision:
+    if not full_directory_revision(archive, archive_type):
         if archive.get("exclude_restart_files"):
             return 1, "review", "The historical archive excluded restart files by policy."
         return 1, "review", "An archive is recorded. Full directory verification is unavailable."
@@ -323,9 +546,19 @@ def archived_sources(
             archive.get("verification_completed_at_utc"),
         )])
         note = "Restart files excluded" if archive.get("exclude_restart_files") else "Archive recorded"
+        source_kind = row["type"]
+        if source_kind in RUN_TYPES:
+            source_kind = "simulation"
+        elif source_kind in POOL_TYPES:
+            source_kind = "pool"
+        size = None
+        if full_directory_revision(archive, link["archive_type"]) and utc_stamp(archive.get("verification_completed_at_utc")):
+            size = nonnegative_bytes(archive.get("source_total_bytes"))
+            if size is not None and size >= 2**63:
+                size = None
         records.append(storage_item(
             machine, "archive", row["name"], path, archive_path=archive_path,
-            observed_at=archived_at, note=note,
+            observed_at=archived_at, note=note, archive_source_kind=source_kind, size=size,
         ))
         if row["type"] in RUN_TYPES:
             artifact = archive_artifacts.get((row["id"], archive_path), {})
@@ -416,6 +649,20 @@ def quota_observations(
     return records
 
 
+def measured_archive_usage(items: list[dict[str, Any]]) -> tuple[int | None, int]:
+    sized = sorted(
+        ((item["archive_path"].rstrip("/"), item["size_bytes"]) for item in items
+         if item["kind"] == "archive" and item["archive_path"] and item["size_bytes"] is not None),
+        key=lambda entry: (len(entry[0]), entry[0], -entry[1]),
+    )
+    included: dict[str, int] = {}
+    for path, size in sized:
+        if not any(path == parent or path.startswith(parent + "/") for parent in included):
+            included[path] = size
+    total = sum(included.values())
+    return total if included and total < 2**63 else None, len(included)
+
+
 def machine_summary(
     seen_machines: set[str],
     storage: list[tuple[str, dict[str, Any]]],
@@ -433,12 +680,14 @@ def machine_summary(
                 entries[item_id] = item
         items = sorted(entries.values(), key=lambda item: (item["kind"], item["name"].casefold(), item["id"]))
         counts = Counter(item["kind"] for item in items)
+        archive_bytes, measured_archives = measured_archive_usage(items)
         defaults = dict.fromkeys(("known_bytes", "quota_used_bytes", "quota_limit_bytes", "updated_at", "storage_scope"))
         latest_quota = max((quota for host, quota in quotas if host == machine),
                            key=lambda quota: quota["updated_at"], default={})
         machines[machine] = {
             "id": machine, "name": MACHINE_NAMES[machine], "remote_runs": counts["remote"],
             "archived_runs": counts["archive"], "measured_runs": counts["disk"], "storage": items,
+            "known_archive_bytes": archive_bytes, "measured_archives": measured_archives,
             **defaults, **latest_quota,
         }
     return sorted(machines.values(), key=lambda item: item["name"])
@@ -496,6 +745,7 @@ def local_snapshot(now: datetime, config_dir: Path | None) -> dict[str, Any]:
                 raise FileNotFoundError(path)
             with ReadOnlyRepository(path) as repo:
                 all_rows, info = {}, {}
+                database_campaigns = []
                 for entry in registered:
                     try:
                         entity = repo.get_entity(entry["uid"])
@@ -511,12 +761,20 @@ def local_snapshot(now: datetime, config_dir: Path | None) -> dict[str, Any]:
                         if row_id not in all_rows:
                             all_rows[row_id] = row
                             info[row_id] = object_json(row["metadata_json"])
-                    campaign, alert = campaign_details(entry, rows, info, now)
+                    campaign, alert = campaign_details(entry, rows, info, now, repo)
                     campaigns.append(campaign)
+                    database_campaigns.append(campaign)
                     if alert:
                         alerts.append(alert)
                     remaining.remove(entry)
                 archives, archive_evidence = archived_sources(repo, all_rows, info)
+                details_by_uid = {
+                    row["uid"]: simulation_details(repo, row, info[row_id], archive_evidence.get(row_id, {}))
+                    for row_id, row in all_rows.items() if row["type"] in RUN_TYPES
+                }
+                for campaign in database_campaigns:
+                    for simulation in campaign["simulations"]:
+                        simulation["details"] = details_by_uid[simulation["uid"]]
                 gx_input_entities = {
                     row["entity_id"]
                     for row in repo.conn.execute("SELECT DISTINCT entity_id FROM artifact WHERE kind='gx_input'")
@@ -534,7 +792,7 @@ def local_snapshot(now: datetime, config_dir: Path | None) -> dict[str, Any]:
                             and record(metadata.get("remote_metadata")).get("exists") is not False):
                         storage.append(storage_item(
                             machine, "remote", row["name"], remote_path,
-                            observed_at=observation(metadata), note="Recorded remote path",
+                            observed_at=observation(metadata, status=row["status"]), note="Recorded remote path",
                             archive_plan_eligible=gx_archive_plan_eligible(
                                 machine, remote_path, metadata, row_id in gx_input_entities,
                             ),
@@ -553,7 +811,7 @@ def local_snapshot(now: datetime, config_dir: Path | None) -> dict[str, Any]:
             for entry in remaining:
                 add_unavailable(campaigns, alerts, entry, message)
 
-    state_order = {"running": 0, "pending": 1, "attention": 2, "idle": 3, "unavailable": 4}
+    state_order = {"running": 0, "pending": 1, "attention": 2, "idle": 3, "unavailable": 4, "completed": 5}
     snapshot["campaigns"] = sorted(campaigns, key=lambda item: (state_order[item["state"]], item["name"].casefold()))
     alerts.sort(key=lambda alert: not alert["id"].endswith(":check-status"))
     snapshot["machines"] = machine_summary(seen_machines, storage, quotas)
@@ -567,7 +825,8 @@ def add_unavailable(
 ) -> None:
     campaigns.append({
         **entry, **dict.fromkeys((*RUN_STATES, "updated_at", "checked_at", "count_kind")),
-        "machines": [], "state": "unavailable", "message": message,
+        "machines": [], "simulations": None, "simulation_pools": None,
+        "state": "unavailable", "message": message,
     })
     alerts.append({
         "id": f"{entry['uid']}:database", "title": "Campaign database unavailable",
@@ -580,15 +839,46 @@ def demo_snapshot(now: datetime) -> dict[str, Any]:
     observed = utc_stamp((now - timedelta(days=2)).date().isoformat() + "T15:00:00Z")
     updated = utc_stamp((now - timedelta(days=1)).date().isoformat() + "T15:00:00Z")
     campaigns = []
-    for uid, name, host, running, pending, completed, attention, state in [
-        ("demo_replay", "Tungsten transport · GX replay", "Perlmutter", 8, 12, 36, 0, "running"),
-        ("demo_nstxu", "NSTX-U · XGC edge scan", "Polaris", 0, 4, 18, 0, "pending"),
-        ("demo_pedestal", "Pedestal · resolution scan", "Aurora", 0, 0, 24, 0, "idle"),
+    for uid, name, host, examples in [
+        ("demo_replay", "Tungsten transport · GX replay", "Perlmutter", [
+            ("Replay scan", "GX-R", "RUNNING"), ("Queued replay", "GX-R", "PENDING"),
+            ("Baseline replay", "GX-R", "SUCCESS"), ("Source history", "GX", "SUCCESS"),
+            ("Trace charge scan", "Tracer", "SUCCESS"),
+        ]),
+        ("demo_nstxu", "NSTX-U · XGC edge scan", "Polaris", [
+            ("NSTX-U edge scan", "XGC1", "PENDING"), ("Reference edge run", "XGCa", "SUCCESS"),
+        ]),
+        ("demo_pedestal", "Pedestal · resolution scan", "Aurora", [
+            ("Pedestal resolution scan", "AGIK", "SUCCESS"),
+            ("High-resolution variant", "AGIK", "accepted_failure"),
+            ("Alternative grid", "AGIK", "put_aside"),
+        ]),
     ]:
+        simulations = []
+        for i, (title, kind, status) in enumerate(examples, start=1):
+            state, disposition = run_presentation(status, {})
+            simulation = {"uid": f"{uid}-{i}", "name": title, "kind": kind, "status": status,
+                          "state": state, "disposition": disposition, "stale_activity": state == "running"}
+            run_path = f"/scratch/demo/{simulation['uid']}"
+            details = {
+                "machine": host, "run_path": run_path, "updated_at": updated, "observed_at": observed,
+                "files": [{"id": f"{simulation['uid']}-input", "kind": "input", "path": f"{run_path}/input"}],
+                "file_count": 1,
+            }
+            if simulation["status"] == "RUNNING":
+                details["job_id"] = "4821071"
+            if simulation["name"] == "Baseline replay":
+                details.update(archive_path="hpss://nersc/demo/gx/baseline", archive_state="archived")
+            simulation["details"] = details
+            simulations.append(simulation)
+        counts = Counter(simulation["state"] for simulation in simulations)
+        dismissed = sum(simulation["disposition"] is not None for simulation in simulations)
         campaigns.append({
             "uid": uid, "name": name, "profile_path": None, "database_path": None,
-            "machines": [host], "running": running, "pending": pending, "completed": completed,
-            "attention": attention, "state": state, "count_kind": "runs", "updated_at": updated,
+            "machines": [host], **{key: counts[key] for key in RUN_STATES},
+            "successful": counts["completed"] - dismissed, "dismissed": dismissed, "stale": counts["running"],
+            "simulations": sorted(simulations, key=simulation_order), "simulation_pools": [],
+            "state": campaign_state(counts), "count_kind": "runs", "updated_at": updated,
             "checked_at": observed,
             "message": None,
         })
@@ -599,6 +889,7 @@ def demo_snapshot(now: datetime) -> dict[str, Any]:
     _, replay_archive = storage_item(
         "perlmutter", "archive", "Baseline replay", "/scratch/demo/gx/replay/baseline",
         observed_at=observed, archive_path="hpss://nersc/demo/gx/baseline", note="Verified directory revision",
+        archive_source_kind="simulation",
     )
     _, replay_remote = storage_item(
         "perlmutter", "remote", "Replay scan", "/scratch/demo/gx/replay/scan", observed_at=observed,
@@ -617,7 +908,7 @@ def demo_snapshot(now: datetime) -> dict[str, Any]:
     _, older_archive = storage_item(
         "perlmutter", "archive", "Continued replay", "/scratch/demo/gx/replay/continued",
         observed_at=observed, archive_path="hpss://nersc/demo/gx/continued",
-        note="Verified earlier directory revision",
+        note="Verified earlier directory revision", archive_source_kind="simulation",
     )
     _, continued_remote = storage_item(
         "perlmutter", "remote", "Continued replay", "/scratch/demo/gx/replay/continued", observed_at=updated,
@@ -652,7 +943,7 @@ def demo_snapshot(now: datetime) -> dict[str, Any]:
         "generated_at": generated, "mode": "demo", "campaigns": campaigns, "machines": machines,
         "alerts": [{
             "id": "demo_replay:check-status", "title": "Scheduler mismatch",
-            "detail": "Slurm job 4821071 reached its time limit. Datamak still shows 8 cases running.",
+            "detail": "Slurm job 4821071 reached its time limit. Datamak still shows one case running.",
             "campaign_uid": "demo_replay",
         }],
         "hpc_status": "cached",

@@ -27,10 +27,11 @@ SSH_OPTIONS = (
 )
 QUOTA_COMMANDS = {
     "aurora": "LC_ALL=C myquota; LC_ALL=C myprojectquotas",
-    "perlmutter": "LC_ALL=C showquota",
+    "perlmutter": "LC_ALL=C showquota; LC_ALL=C showquota --no-default-fs --hpss || :",
     "polaris": "LC_ALL=C myquota",
 }
 UNITS = {letter: 1024**power for power, letter in enumerate("BKMGTPE")}
+HPSS_CHARGE = re.compile(r"(\S+) usage on HPSS charged to (\S+)")
 SPACE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([BKMGTPE])(i?B)?\*?", re.IGNORECASE)
 ALCF_ROW = re.compile(r"\s*(\S+)\s+(User|Project)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s*")
 
@@ -72,18 +73,27 @@ def parse_alcf(stdout: str) -> list[dict]:
 
 def parse_nersc(stdout: str) -> list[dict]:
     filesystem_names = {"home": "Home", "pscratch": "SCRATCH"}
-    quotas = []
+    quotas = {}
     for line in stdout.splitlines():
         line = line.strip()
         if not line.startswith("|") or not line.endswith("|"):
             continue
         columns = [column.strip() for column in line[1:-1].split("|")]
-        if len(columns) < 3 or columns[0] not in filesystem_names:
+        if len(columns) < 3:
             continue
-        scope = filesystem_names[columns[0]]
-        if (entry := quota_row(scope, columns[1], columns[2])) is not None:
-            quotas.append(entry)
-    return quotas
+        filesystem = columns[0]
+        charge = HPSS_CHARGE.fullmatch(filesystem)
+        if charge:
+            account, project = charge.groups()
+            scope = f"HPSS · {project} ({account})"
+        elif filesystem in filesystem_names:
+            scope = filesystem_names[filesystem]
+        else:
+            continue
+        entry = quota_row(scope, columns[1], columns[2])
+        if entry is not None and (not charge or entry["limit_bytes"] > 0):
+            quotas.setdefault(scope, entry)
+    return list(quotas.values())
 
 
 def ssh(arguments: tuple[str, ...], timeout: int) -> subprocess.CompletedProcess:
@@ -94,15 +104,29 @@ def ssh(arguments: tuple[str, ...], timeout: int) -> subprocess.CompletedProcess
     )
 
 
+def _active_connection_options(host: str) -> tuple[str, ...] | None:
+    """Find a reusable SSH master locally without opening a network connection."""
+    for options in ((), ("-o", FALLBACK_CONTROL_PATH)):
+        if ssh((*options, "-O", "check", host), timeout=3).returncode == 0:
+            return options
+    return None
+
+
 def connection_options(host: str) -> tuple[str, ...]:
-    # OpenSSH tries the configured socket by default. Also recognize the
-    # dedicated socket created by the displayed Connect command.
-    if ssh(("-O", "check", host), timeout=3).returncode == 0:
-        return ()
-    fallback = ("-o", FALLBACK_CONTROL_PATH)
-    if ssh((*fallback, "-O", "check", host), timeout=3).returncode == 0:
-        return fallback
-    return ()
+    return _active_connection_options(host) or ()
+
+
+def connection_status(machine: str) -> dict:
+    host = HOSTS[machine]
+    label = machine.capitalize()
+    response = {"ssh_host": host, "connect_args": [*CONNECT_OPTIONS, host]}
+    try:
+        options = _active_connection_options(host)
+    except (OSError, subprocess.TimeoutExpired):
+        return {**response, "state": "unavailable", "message": f"Could not check the {label} SSH connection."}
+    if options is not None:
+        return {**response, "state": "connected", "message": f"Connected to {label}."}
+    return {**response, "state": "connect_required", "message": f"Connect to {label} to refresh campaign status."}
 
 
 def connection_error(machine: str, stderr: str) -> tuple[str, str]:
@@ -127,18 +151,23 @@ def refresh_quota(machine: str) -> dict:
         "state": "unavailable", "message": "", "ssh_host": host,
         "connect_args": [*CONNECT_OPTIONS, host], "quotas": [],
     }
+    parser = parse_nersc if machine == "perlmutter" else parse_alcf
     try:
         connection = ssh((*connection_options(host), host, QUOTA_COMMANDS[machine]), timeout=25)
-    except subprocess.TimeoutExpired:
-        return {**response, "message": "The SSH quota check timed out."}
+    except subprocess.TimeoutExpired as error:
+        # Perlmutter reports disk quotas first. Preserve any finished rows if
+        # the HPSS request reaches the timeout.
+        partial = error.stdout or b""
+        quotas = parser(partial.decode("utf-8", errors="replace")) if machine == "perlmutter" else []
+        if not quotas:
+            return {**response, "message": "The SSH quota check timed out."}
     except OSError as error:
         return {**response, "message": f"Could not run SSH: {error}"}
-
-    if connection.returncode == 255:
-        state, message = connection_error(machine, connection.stderr)
-        return {**response, "state": state, "message": message}
-    parser = parse_nersc if machine == "perlmutter" else parse_alcf
-    quotas = parser(connection.stdout)
+    else:
+        if connection.returncode == 255:
+            state, message = connection_error(machine, connection.stderr)
+            return {**response, "state": state, "message": message}
+        quotas = parser(connection.stdout)
     if not quotas:
         return {**response, "message": "The login node did not return usable quota figures."}
 
